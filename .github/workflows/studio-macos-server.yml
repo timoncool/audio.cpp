@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   macos-arm64-metal:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
