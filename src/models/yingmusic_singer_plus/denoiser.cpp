@@ -129,7 +129,7 @@ public:
                     // Existing linear CFG uses negative + scale * (positive-negative).
                     prediction = modules::FlowSamplerCfgGraphModule().build(ctx, positive, negative, guidance_);
                 }
-                auto updated = modules::FlowSamplerEulerGraphModule({}).build(ctx, state, prediction, dt_);
+                auto updated = modules::FlowSamplerEulerGraphModule().build(ctx, state, prediction, dt_);
                 return modules::DeviceDenoiserGraph{state, prediction, updated};
             });
         frames_ = frames;
