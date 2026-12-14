@@ -26,6 +26,9 @@ add_engine_test(audio_chunking_test tests/unittests/test_audio_chunking.cpp)
 # audio_dsp
 add_engine_test(audio_dsp_test tests/unittests/test_audio_dsp.cpp)
 
+# audiotools_loudness
+add_engine_test(audiotools_loudness_test tests/unittests/test_audiotools_loudness.cpp)
+
 # backend_device_resolution
 add_engine_test(backend_device_resolution_test tests/unittests/test_backend_device_resolution.cpp)
 
@@ -71,6 +74,9 @@ endif()
 add_engine_test(chinese_normalization_test tests/unittests/test_chinese_normalization.cpp)
 
 # Dictionary lookup and phrase matching, without model packages.
+add_engine_test(ascii_transliteration_test tests/unittests/test_ascii_transliteration.cpp --log)
+audiocpp_use_utf8_codepage(ascii_transliteration_test)
+
 add_engine_test(mandarin_pinyin_test tests/unittests/test_mandarin_pinyin.cpp --log)
 audiocpp_use_utf8_codepage(mandarin_pinyin_test)
 target_link_libraries(mandarin_pinyin_test PRIVATE Threads::Threads)
@@ -222,6 +228,9 @@ add_engine_test(hf_tokenizer_sequence_decode_test tests/unittests/test_hf_tokeni
 # hf_tokenizer_vocab_bounds
 add_engine_test(hf_tokenizer_vocab_bounds_test tests/unittests/test_hf_tokenizer_vocab_bounds.cpp)
 
+# hf_unigram_tokenizer
+add_engine_test(hf_unigram_tokenizer_test tests/unittests/test_hf_unigram_tokenizer.cpp)
+
 # Request validation (IndexTTS2)
 if (index_tts2 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(index_tts2_request_test tests/index_tts2/request_test.cpp)
@@ -231,6 +240,13 @@ endif()
 if (irodori_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(irodori_text_tokenizer_test tests/irodori_tts/test_text_tokenizer.cpp)
     add_engine_test(irodori_duration_noise_test tests/irodori_tts/test_duration_noise.cpp)
+endif()
+
+# irodori_tts_v5
+if (irodori_tts_v5 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(irodori_tts_v5_text_test tests/irodori_tts_v5/test_text.cpp)
+    add_engine_test(irodori_tts_v5_duration_test tests/irodori_tts_v5/test_duration.cpp)
+    add_engine_test(irodori_tts_v5_guidance_test tests/irodori_tts_v5/test_guidance.cpp)
 endif()
 
 # kaldi_fbank_sparse
@@ -363,6 +379,7 @@ endif()
 # Text-normalization reference vectors (MOSS-TTS v1.5)
 add_executable(moss_tts_v15_text_normalization_test
     tests/moss_tts_v15/text_normalization_test.cpp
+    src/community_models/moss_tts_v15/text_normalization.cpp
 )
 target_link_libraries(moss_tts_v15_text_normalization_test PRIVATE engine_runtime ggml)
 add_test(NAME moss_tts_v15_text_normalization
@@ -714,6 +731,9 @@ add_engine_test(t5_encoder_runtime_test tests/unittests/test_t5_encoder_runtime.
 # torch_random
 add_engine_test(torch_random_test tests/unittests/test_torch_random.cpp)
 
+# torch_cpu_random
+add_engine_test(torch_cpu_random_test tests/unittests/test_torch_cpu_random.cpp)
+
 # tq2_1
 add_engine_test(tq2_1_test tests/unittests/test_tq2_1.cpp)
 target_include_directories(tq2_1_test PRIVATE external/ggml/src)
@@ -725,11 +745,7 @@ add_engine_test(transformer_kv_ring_test tests/unittests/test_transformer_kv_rin
 add_engine_test(transpose_module_test tests/unittests/test_transpose_module.cpp)
 
 # unicode_normalization
-if (supertonic IN_LIST AUDIOCPP_LINKED_MODELS)
-    add_engine_test(unicode_normalization_test tests/unittests/test_unicode_normalization.cpp)
-    target_sources(unicode_normalization_test PRIVATE
-        src/models/supertonic/tokenizer_text.cpp)
-endif()
+add_engine_test(unicode_normalization_test tests/unittests/test_unicode_normalization.cpp)
 
 # vad_loader
 add_engine_test(vad_loader_test tests/unittests/test_vad_loader.cpp)

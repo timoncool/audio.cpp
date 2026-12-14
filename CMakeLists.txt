@@ -57,8 +57,19 @@ foreach(AUDIOCPP_MODEL_SPEC_FILE IN LISTS AUDIOCPP_MODEL_SPEC_FILES)
     get_filename_component(AUDIOCPP_MODEL_SPEC_FAMILY "${AUDIOCPP_MODEL_SPEC_FILE}" NAME_WE)
     file(READ "${AUDIOCPP_MODEL_SPEC_FILE}" AUDIOCPP_MODEL_SPEC_JSON)
     audiocpp_model_spec_literal(AUDIOCPP_MODEL_SPEC_LITERAL "${AUDIOCPP_MODEL_SPEC_JSON}")
-    string(APPEND AUDIOCPP_CONVERTER_MODEL_SPEC_ENTRIES
-        "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
+    string(JSON AUDIOCPP_MODEL_SPEC_SOURCE_COUNT LENGTH "${AUDIOCPP_MODEL_SPEC_JSON}" sources)
+    if (AUDIOCPP_MODEL_SPEC_SOURCE_COUNT GREATER 0)
+        math(EXPR AUDIOCPP_MODEL_SPEC_SOURCE_LAST "${AUDIOCPP_MODEL_SPEC_SOURCE_COUNT} - 1")
+        foreach(AUDIOCPP_MODEL_SPEC_SOURCE_INDEX RANGE ${AUDIOCPP_MODEL_SPEC_SOURCE_LAST})
+            string(JSON AUDIOCPP_MODEL_SPEC_SOURCE_FORMAT GET "${AUDIOCPP_MODEL_SPEC_JSON}"
+                sources ${AUDIOCPP_MODEL_SPEC_SOURCE_INDEX} format)
+            if (AUDIOCPP_MODEL_SPEC_SOURCE_FORMAT STREQUAL "gguf")
+                string(APPEND AUDIOCPP_CONVERTER_MODEL_SPEC_ENTRIES
+                    "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
+                break()
+            endif()
+        endforeach()
+    endif()
     string(APPEND AUDIOCPP_NATIVE_PACKAGE_SPEC_ENTRIES
         "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
     if (AUDIOCPP_DEPLOYMENT_BUILD)
@@ -612,14 +623,14 @@ add_library(engine_core OBJECT
     src/framework/io/text.cpp
     src/framework/text/chinese_normalization.cpp
     src/framework/text/chinese_variant.cpp
-    src/framework/text/korean_hangul.cpp
-    src/framework/text/japanese_kanji_reader.cpp
-    src/framework/text/mandarin_pinyin_reader.cpp
+    src/framework/text/transliteration/ascii.cpp
+    src/framework/text/transliteration/korean_hangul.cpp
+    src/framework/text/transliteration/japanese_kanji.cpp
+    src/framework/text/transliteration/mandarin_pinyin.cpp
     src/framework/text/chunking.cpp
     src/framework/text/codepoints.cpp
     src/framework/text/markup_tags.cpp
     src/framework/text/subtitle.cpp
-    src/framework/text/moss_tts_normalization.cpp
     src/framework/text/text_normalization.cpp
     src/framework/text/preparation.cpp
     src/framework/text/TN/frontend.cpp
@@ -647,7 +658,6 @@ add_library(engine_core OBJECT
     src/framework/text/TN/hindi.cpp
     src/framework/text/TN/korean.cpp
     src/framework/text/TN/russian.cpp
-    src/framework/text/unicode_normalization.cpp
     src/framework/io/yaml.cpp
     src/framework/io/binary.cpp
     src/framework/io/safetensors.cpp
@@ -737,6 +747,7 @@ add_library(engine_core OBJECT
     src/framework/modules/transformers/gemma_decoder.cpp
     src/framework/modules/optimizations/fast_kv_modules.cpp
     src/framework/tokenizers/hf_tokenizer_json.cpp
+    src/framework/tokenizers/hf_unigram.cpp
     src/framework/tokenizers/llama_bpe.cpp
     src/framework/tokenizers/qwen_bpe_bundle.cpp
     external/llama_tokenizer/bpe-core.cpp
@@ -745,6 +756,7 @@ add_library(engine_core OBJECT
     src/framework/tokenizers/sentencepiece.cpp
     src/framework/audio/fft.cpp
     src/framework/audio/kaldi_fbank.cpp
+    src/framework/audio/loudness.cpp
     src/framework/audio/activity.cpp
     src/framework/audio/probability_segmenter.cpp
     src/framework/audio/activity_graph.cpp
@@ -798,8 +810,17 @@ add_library(engine_core OBJECT
     src/framework/sampling/hf_sampler.cpp
     src/framework/sampling/noise.cpp
     src/framework/sampling/torch_random.cpp
+    src/framework/sampling/torch_cpu_random.cpp
 )
 audiocpp_configure_runtime_object(engine_core)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Keep multiply-add rounding identical to torch's CPU normal kernel.
+    set_source_files_properties(src/framework/sampling/torch_cpu_random.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # Keep the float32 filter rounding identical to torchaudio's lfilter.
+    set_source_files_properties(src/framework/audio/loudness.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 
 # These two small built-in model paths are kept outside the selectable composite list for now.
 add_library(engine_model_silero_vad OBJECT
@@ -1880,6 +1901,7 @@ audiocpp_add_model(moss_tts_v15
     SOURCES
         src/community_models/moss_tts_v15/assets.cpp
         src/community_models/moss_tts_v15/prompt.cpp
+        src/community_models/moss_tts_v15/text_normalization.cpp
         src/community_models/moss_tts_v15/session.cpp
         src/community_models/moss_tts_v15/loader.cpp
     INCLUDES
@@ -2251,7 +2273,6 @@ audiocpp_add_model(audio8_tts
         engine/community_models/audio8_tts/session.h
     LOADERS
         engine::models::audio8_tts::make_audio8_tts_loader
-    OBJECT_LIBRARIES utf8proc_vendor
 )
 
 audiocpp_add_model(magpie_tts
@@ -2468,6 +2489,20 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Keep multiply-add rounding identical to torch's CPU noise kernel.
     set_source_files_properties(src/models/irodori_tts/noise.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
+
+audiocpp_add_model(irodori_tts_v5
+    SOURCES
+        src/models/irodori_tts_v5/assets.cpp
+        src/models/irodori_tts_v5/condition_encoder.cpp
+        src/models/irodori_tts_v5/dit.cpp
+        src/models/irodori_tts_v5/duration.cpp
+        src/models/irodori_tts_v5/session.cpp
+        src/models/irodori_tts_v5/text.cpp
+    INCLUDES
+        engine/models/irodori_tts_v5/session.h
+    LOADERS
+        engine::models::irodori_tts_v5::make_irodori_tts_v5_loader
+)
 
 audiocpp_add_model(index_tts2
     SOURCES
