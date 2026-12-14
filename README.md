@@ -15,6 +15,20 @@ Lost in a sea of audio model names, papers, and codebases? Explore **100+ audio 
 
 > [!TIP]
 >
+> **Minor release v0.9.8-mr3-acemusic**
+>
+> **Music:** [Magenta RealTime 3](docs/models/magenta_realtime_3.md), [ACE Music V1 Flash](docs/models/ace_music.md), [YuE2 RS-FTW 4.6B](docs/models/yue2.md#rs-ftw-46b).
+>
+> **Speech:** [Haru](docs/community_models/haru.md), [LongCat-AudioDiT2](docs/models/longcat_audiodit2.md).
+>
+> **Separation:** [DBS-TIGER and DBS-BSRNN](docs/models/dbs.md).
+>
+> **WebUI:** New **Audio to subtitles** app for transcription, subtitle editing and SRT/VTT export.
+>
+> **CPU:** Opt-in `optimized_v1` accelerates CPU inference across models, with measured request-time reductions including **57% for Piper, 35–38% for Irodori-TTS, 31% for PocketTTS and 26% for CrisperWhisper**. Select with `--backend cpu --backend-impl optimized_v1`. [Measurements](https://github.com/0xShug0/audio.cpp/pull/1588).
+
+> [!TIP]
+>
 > **v0.9.8 highlights**
 >
 > **New speech models:** Transcribe speech in 14 languages with [Cohere Transcribe 2.0 and Nano](docs/models/cohere_asr2.md), from the compact 450M Nano to the larger 2B model. Get word-level timestamps, align existing transcripts, or transcribe incoming audio in chunks, with beam search available for decoding. New ports include [GigaEdge TTS](docs/models/gigaedge_tts.md), [Libra-TTS](docs/community_models/libra_tts.md), [Reverb-TTS](docs/models/reverb.md) and [NeMo Conformer-CTC Small](docs/models/nemo_conformer_ctc.md). Existing families gain GigaAM Multilingual-v2 and plain Whisper large-v3-turbo checkpoints.
@@ -36,7 +50,7 @@ audio.cpp is built for real end-to-end execution rather than one-off model demos
 
 ## Features
 
-⭐ **165 audio model families and 260+ variants.** Run TTS, ASR, music generation, voice cloning, conversion, separation, and more locally through a shared CLI and server API.
+⭐ **170 audio model families and 268+ variants.** Run TTS, ASR, music generation, voice cloning, conversion, separation, and more locally through a shared CLI and server API.
 
 ⭐ **Built-in WebUI.** Generate and clone voices in Studio, compare models in Arena, manage models and voice libraries, and assemble narration with reusable speakers and passage editing in the TTS app.
 
@@ -60,7 +74,9 @@ audio.cpp would not be moving this quickly without generous contributors bringin
 ## News
 
 > [!IMPORTANT]
-> **2026-12-08 — Release v0.9.8:** Cohere Transcribe 2.0 and Nano bring multilingual ASR, word timestamps, forced alignment, beam search and chunk-based streaming. YingMusic-Singer-Plus adds melody-conditioned singing with new lyrics, and Qwen-Audio-Jev Tiny adds audio decision-making. New TTS models include GigaEdge TTS, Libra-TTS and Reverb-TTS, while NeMo Conformer-CTC Small expands ASR. CosyVoice3 gains long-form voice conversion, and BS-RoFormer adds SW six-stem separation. Fish Audio receives major improvements, bringing **native batching**, faster inference (up to 1.32× faster) and lower memory use. Faster CosyVoice3 CPU vocoding and CrisperWhisper encoding join request-reuse and timestamp fixes. Streaming transcription details, a machine-readable HTTP API contract, offline output gain, shared multilingual text normalization and WebUI model updates round out the release. Thanks to everyone contributing models, optimizations, fixes and validation!
+> **2026-12-13 — Minor release v0.9.8-mr3-acemusic:** New Magenta RealTime 3 and ACE Music V1 Flash music models, YuE2 RS-FTW 4.6B, Haru speech conversation, LongCat speech synthesis and cloning, and DBS dialogue/music/effects separation. The opt-in `optimized_v1` CPU path adds acceleration for supported x86 systems. Thanks to everyone contributing models, optimizations and validation!
+
+**2026-12-08 — Release v0.9.8:** Cohere Transcribe 2.0 and Nano bring multilingual ASR, word timestamps, forced alignment, beam search and chunk-based streaming. YingMusic-Singer-Plus adds melody-conditioned singing with new lyrics, and Qwen-Audio-Jev Tiny adds audio decision-making. New TTS models include GigaEdge TTS, Libra-TTS and Reverb-TTS, while NeMo Conformer-CTC Small expands ASR. CosyVoice3 gains long-form voice conversion, and BS-RoFormer adds SW six-stem separation. Fish Audio receives major improvements, bringing **native batching**, faster inference (up to 1.32× faster) and lower memory use. Faster CosyVoice3 CPU vocoding and CrisperWhisper encoding join request-reuse and timestamp fixes. Streaming transcription details, a machine-readable HTTP API contract, offline output gain, shared multilingual text normalization and WebUI model updates round out the release.
 
 **2026-11-30 — Release v0.9.7:** TalkingHead and DITTO bring speech-driven portrait animation with streaming audio input. New models and variants expand compact TTS, multilingual ASR, music transcription, and instrument generation. The WebUI adds streaming mode, independent auto play, automatic output saving, and clearer model controls. Faster inference and WAV processing, runtime lifecycle fixes, simpler server startup, and expanded framework documentation round out the release.
 
@@ -112,6 +128,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **gigaedge_tts** (C)<br>[@Ruslan](https://github.com/Ruslan) | TTS | ru | [GigaEdge TTS](docs/models/gigaedge_tts.md) | GGUF FP32/F16, Stream |
 | **glm_tts** (C)<br>Mirek [@mirek190](https://github.com/mirek190) | TTS, Clone | zh, en | [GLM-TTS](docs/models/glm_tts.md) | GGUF |
 | **gradium_phonon** | TTS | en/fr/de/es/pt | [Phonon 31M EN, 40M FR/Multilingual](docs/models/gradium_phonon.md) | GGUF Q8, Safetensors, Stream |
+| **haru** (C) | Dialogue, S2S · Conversation | en, es, pt, de, fr, zh, ja, ru, ko | [Haru-4B, Haru-122B-A10B-Preview](docs/community_models/haru.md) | GGUF Q8_0, mixed IQ2_S/IQ4_XS, Stream |
 | **higgs_audio_tts** | TTS, Clone, Ctrl | auto | [Higgs Audio v3 TTS 4B](docs/models/higgs_audio_tts.md) | GGUF 16/Q8, Stream |
 | **index_tts2** | TTS, Clone, Ctrl | zh, en, ja, es, ar | [IndexTTS-2](docs/models/index_tts2.md)<br>IndexTTS-2.5 | GGUF 16/Q8, Stream |
 | **inflect_v2** (C)<br>Jan [@JanWerder](https://github.com/JanWerder) | TTS | en | [Inflect Micro v2 and Nano v2](docs/models/inflect_v2.md) | GGUF FP32 |
@@ -124,6 +141,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **lfm2_audio** (C)<br>[@ykhrustalev](https://github.com/ykhrustalev) / Liquid AI | ASR, TTS, S2S · Conversation | en, ja | [LFM2.5-Audio](docs/models/lfm2_audio.md) | GGUF F32/16/Q8/Q4, Stream |
 | **lfm3_audio** (C)<br>Community | ASR, TTS, S2S · Conversation | en, ar, da, de, el, es, fi, fr, he, it, ja, ko, nl, pl, pt, sv, tr, zh | [LFM3-Audio](docs/models/lfm3_audio.md) | GGUF BF16/16/Q8/Q4, Safetensors, Stream, experimental |
 | **libra_tts** (C) | TTS | en, zh, ja, ko, de, fr, es, it, pt, ru, ar, hi, pa, bn, ur, id | [Libra-TTS](docs/community_models/libra_tts.md) | GGUF BF16/FP16/Q8_0, Safetensors via config, Stream, experimental |
+| **longcat_audiodit2** | TTS, Clone | en, zh | [LongCat-AudioDiT2 NAR 3.5B DMDR](docs/models/longcat_audiodit2.md) | GGUF F16/Q8_0 |
 | **magpie_tts** | TTS | ar-AE, ar-MSA, ar-SA, de, en, es, fr, hi, it, ko, pt-BR, vi, zh | [MagpieTTS Multilingual 357M (v2607)](docs/models/magpie_tts.md) | GGUF original/Q8 |
 | **maya1** | TTS, Design, Ctrl | en | [Maya1](docs/models/maya1.md) | GGUF original/Q8 |
 | **ming3_tts** | TTS, Clone, Design, Ctrl | zh, en, ja, ko, de, fr, es | [Ming 3.0 TTS 0.5B](docs/models/ming3_tts.md) | GGUF BF16/Q8, Stream |
@@ -156,7 +174,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **voxcpm2** | TTS, Clone, Design, Ctrl | ar, da, de, el, en, es, fi, fr, he, hi, id, it, ja, km, ko, lo, ms, my, nl, no, pl, pt, ru, sv, sw, th, tl, tr, vi, zh | [VoxCPM2-2B](docs/tts.md#voxcpm2)<br>VocalRender-Pro | GGUF 16/Q8, Stream, LoRA |
 | **voxmel_tts** | TTS, Clone | en, zh | [VoxMel 0.6B](docs/models/voxmel_tts.md) | GGUF F16/Q8 |
 | **voxtral_tts** | TTS | en, fr, es, de, it, pt, nl, ar, hi | [Voxtral-4B-TTS-2603](docs/models/voxtral_tts.md) | GGUF BF16/Q8, Stream |
-| **xtts_v2** (C)<br>[@whoreson](https://github.com/whoreson) | TTS, Clone | en, es, fr, de, it, pt, pl, tr, ru, nl, cs, ar, zh-cn, hu, ko, ja, hi | [Coqui XTTS v2](docs/community_models/xtts_v2.md) | GGUF original/Q8_0/Q4_K_M |
+| **xtts_v2** (C)<br>[@whoreson](https://github.com/whoreson) | TTS, Clone | en, es, fr, de, it, pt, pl, tr, ru, nl, cs, ar, hu, hi; pre-romanized input for zh-cn, ja, ko | [Coqui XTTS v2](docs/community_models/xtts_v2.md) | GGUF original/Q8_0/Q4_K_M |
 | **zipvoice** (C)<br>Community | TTS, Clone | zh, en | [ZipVoice](docs/models/zipvoice.md) | GGUF original/Q8, Stream |
 | **zonos2** (C)<br>[@Ryu1845](https://github.com/Ryu1845) | TTS, Clone | en, fr, de, es, it, pt, ja, zh, ko | [ZONOS2](docs/models/zonos2.md) | GGUF Q8_0, Stream |
 | **zonos3** (C)<br>[@Ryu1845](https://github.com/Ryu1845) | TTS, Clone | en, fr, de, es, it, pt, ja, zh, ko | [ZONOS3-Mini](docs/models/zonos3.md) | GGUF Q4_0/Q8_0, Stream |
@@ -259,12 +277,14 @@ Core and community models are grouped by task and listed alphabetically within e
 
 | Family | Task | Lang | Variants | Runtime |
 |---|---|---|---|---|
+| **ace_music** | Music | multilingual | [ACE Music V1 Flash](docs/models/ace_music.md) | GGUF F16/Q8_0/Q4_0, Stream |
 | **ace_step** | Music, Edit | 50+ langs | [ACE-Step 1.5 Turbo](docs/models/ace_step.md)<br>ACE-Step 1.5 Base<br>ACE-Step 1.5 XL Turbo<br>ACE-Step 1.5 XL SFT | GGUF 16/Q8, LoRA |
 | **heartmula** | Music | zh, en, ja, ko, es | [HeartMuLa-oss-3B](docs/music_generation.md#heartmula) | GGUF 16/Q8 |
 | **ditto** (C) | Talking portrait | lang agnostic | [DITTO](docs/models/ditto.md) | GGUF F16 / Q8, Stream |
 | **latentsync** (C) | Video lip sync | lang agnostic | [LatentSync 1.6](docs/models/latentsync.md) | GGUF F32/F16/Q8, experimental |
 | **liveavatar** (C) | Audio-to-video | auto | [LiveAvatar](docs/models/liveavatar.md) | GGUF NVFP4, Stream |
 | **magenta_realtime_2** | Music | music | [Magenta RealTime 2 Small / Base](docs/models/magenta_realtime_2.md) | GGUF F16/Q8_0, Stream |
+| **magenta_realtime_3** | Music accompaniment | music | [Magenta RealTime 3 Base](docs/models/magenta_realtime_3.md) | GGUF F16/Q8_0, Stream |
 | **foundation_1** | Music, instrument samples | en | [Foundation-1](docs/models/foundation_1.md) | GGUF F16/Q8, Experimental |
 | **midashenglm_gen** | Music, SFX | auto | [MiDashengLM-Gen](docs/models/midashenglm_gen.md) | GGUF F32/Q8 |
 | **minimax_h3** (C) | Video, Music, TTS/Dialogue | auto | [MiniMax-H3](docs/models/minimax_h3.md) | GGUF Q4/INT8 |

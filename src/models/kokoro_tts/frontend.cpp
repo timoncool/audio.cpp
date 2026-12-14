@@ -5,6 +5,7 @@
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/io/json.h"
 #include "engine/framework/io/text.h"
+#include "engine/framework/text/codepoints.h"
 
 #include <algorithm>
 #include <array>
@@ -19,25 +20,12 @@ namespace engine::models::kokoro_tts {
 
 namespace {
 
-std::string trim_ascii(std::string value) {
-    const auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
-    auto begin = value.begin();
-    while (begin != value.end() && is_space(static_cast<unsigned char>(*begin))) {
-        ++begin;
-    }
-    auto end = value.end();
-    while (end != begin && is_space(static_cast<unsigned char>(*(end - 1)))) {
-        --end;
-    }
-    return std::string(begin, end);
-}
-
 std::string default_voice_id() {
     return "af_heart";
 }
 
 std::string resolve_language_code_alias(const std::string & value) {
-    const std::string normalized = engine::io::lowercase_ascii(trim_ascii(value));
+    const std::string normalized = engine::io::lowercase_ascii(io::trim_ascii_whitespace(value));
     if (normalized.empty()) {
         return {};
     }
@@ -94,7 +82,7 @@ std::vector<std::pair<const KokoroVoicePack *, double>> resolve_voice_blend(
         }
         double weight = 1.0;
         if (match[2].matched) {
-            std::istringstream number(trim_ascii(match[2].str()));
+            std::istringstream number(io::trim_ascii_whitespace(match[2].str()));
             if (!(number >> weight) || number.peek() != std::char_traits<char>::eof() ||
                 !std::isfinite(weight) || weight < 0.0) {
                 throw std::runtime_error("Kokoro voice weights must be finite and nonnegative: " + expression);
@@ -172,30 +160,7 @@ EncodedInputIds encode_input_ids_and_count(
     EncodedInputIds encoded;
     encoded.ids.reserve(phonemes.size() + 2);
     encoded.ids.push_back(0);
-    for (size_t i = 0; i < phonemes.size();) {
-        const unsigned char lead = static_cast<unsigned char>(phonemes[i]);
-        size_t width = 0;
-        if ((lead & 0x80u) == 0) {
-            width = 1;
-        } else if ((lead & 0xE0u) == 0xC0u) {
-            width = 2;
-        } else if ((lead & 0xF0u) == 0xE0u) {
-            width = 3;
-        } else if ((lead & 0xF8u) == 0xF0u) {
-            width = 4;
-        } else {
-            throw std::runtime_error("invalid UTF-8 lead byte in Kokoro phoneme string");
-        }
-        if (i + width > phonemes.size()) {
-            throw std::runtime_error("truncated UTF-8 codepoint in Kokoro phoneme string");
-        }
-        for (size_t j = 1; j < width; ++j) {
-            const unsigned char byte = static_cast<unsigned char>(phonemes[i + j]);
-            if ((byte & 0xC0u) != 0x80u) {
-                throw std::runtime_error("invalid UTF-8 continuation byte in Kokoro phoneme string");
-            }
-        }
-        const std::string symbol = phonemes.substr(i, width);
+    for (const auto & symbol : engine::text::split_codepoints(phonemes)) {
         const auto it = assets.vocab.find(symbol);
         if (it == assets.vocab.end()) {
             if (reject_unknown) {
@@ -217,12 +182,10 @@ EncodedInputIds encode_input_ids_and_count(
             // Malformed UTF-8 above still throws — that is a real error. An unknown but
             // well-formed phoneme is not.
             engine::debug::trace_log_scalar("kokoro.skipped_phoneme", std::string_view(symbol));
-            i += width;
             continue;
         }
         encoded.ids.push_back(it->second);
         ++encoded.phoneme_count;
-        i += width;
     }
     encoded.ids.push_back(0);
     return encoded;

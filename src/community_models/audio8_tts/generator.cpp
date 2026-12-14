@@ -11,8 +11,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int64_t kDecodeGraphBucketFrames = 64;
-
 }  // namespace
 
 Audio8TtsGenerator::Audio8TtsGenerator(
@@ -37,22 +35,72 @@ Audio8TtsCodes Audio8TtsGenerator::encode_reference(const runtime::AudioBuffer &
     return codes;
 }
 
-Audio8TtsGenerationResult Audio8TtsGenerator::generate(
+Audio8TtsPrompt Audio8TtsGenerator::build_prompt(
     const Audio8TtsRequest & request,
     const std::vector<Audio8TtsCodes> & reference_codes,
-    const std::optional<Audio8TtsConversationTurn> & previous_turn,
-    bool mem_saver) {
+    const std::optional<Audio8TtsConversationTurn> & previous_turn) {
     engine::debug::trace_log_scalar("audio8_tts.request.has_reference", !request.references.empty());
     engine::debug::trace_log_scalar("audio8_tts.request.reference_count", static_cast<int64_t>(request.references.size()));
     engine::debug::trace_log_scalar("audio8_tts.request.text_chars", static_cast<int64_t>(request.text.size()));
     engine::debug::trace_log_scalar("audio8_tts.request.has_previous_turn", previous_turn.has_value());
     engine::debug::trace_log_scalar("audio8_tts.sampler.seed", request.generation.seed);
     const auto prompt_start = Clock::now();
-    const auto prompt = prompt_builder_.build(request, reference_codes, previous_turn);
+    auto prompt = prompt_builder_.build(request, reference_codes, previous_turn);
     engine::debug::timing_log_scalar(
         "audio8_tts.prompt_build_ms",
         engine::debug::elapsed_ms(prompt_start, Clock::now()));
+    return prompt;
+}
 
+void Audio8TtsGenerator::begin_segment(
+    const Audio8TtsRequest & request,
+    const std::vector<Audio8TtsCodes> & reference_codes,
+    const std::optional<Audio8TtsConversationTurn> & previous_turn) {
+    ar_->begin_generation(build_prompt(request, reference_codes, previous_turn), request.generation);
+}
+
+std::optional<runtime::AudioBuffer> Audio8TtsGenerator::next_audio() {
+    // Keep the frame history for the next text turn. Only new frames enter the codec.
+    const size_t start = frames_.size();
+    for (int64_t i = 0; i < Audio8TtsCodecRuntime::stream_frames; ++i) {
+        const auto frame = ar_->next_frame();
+        if (!frame) {
+            break;
+        }
+        frames_.insert(frames_.end(), frame->begin(), frame->end());
+    }
+    const int64_t width = assets_->config.fast.num_codebooks;
+    const int64_t count = (frames_.size() - start) / width;
+    if (frames_.empty()) {
+        throw std::runtime_error("Audio8 TTS generated no audio frames");
+    }
+    if (count == 0) {
+        return std::nullopt;
+    }
+    engine::debug::trace_log_scalar("audio8_tts.stream.frames", count);
+    return codec_->decode_stream(Audio8TtsCodes::from_frames(frames_.data() + start, count, width));
+}
+
+Audio8TtsCodes Audio8TtsGenerator::segment_codes() const {
+    const int64_t width = assets_->config.fast.num_codebooks;
+    return Audio8TtsCodes::from_frames(frames_.data(), frames_.size() / width, width);
+}
+
+void Audio8TtsGenerator::reset_segment(bool mem_saver) {
+    frames_.clear();
+    ar_->reset_generation();
+    codec_->release_runtime_graphs();
+    if (mem_saver) {
+        ar_->release_runtime_graphs();
+    }
+}
+
+Audio8TtsGenerationResult Audio8TtsGenerator::generate(
+    const Audio8TtsRequest & request,
+    const std::vector<Audio8TtsCodes> & reference_codes,
+    const std::optional<Audio8TtsConversationTurn> & previous_turn,
+    bool mem_saver) {
+    const auto prompt = build_prompt(request, reference_codes, previous_turn);
     const auto ar_start = Clock::now();
     Audio8TtsGenerationResult result;
     result.codes = ar_->generate(prompt, request.generation);
@@ -67,92 +115,6 @@ Audio8TtsGenerationResult Audio8TtsGenerator::generate(
     engine::debug::timing_log_scalar(
         "audio8_tts.codec_decode_ms",
         engine::debug::elapsed_ms(decode_start, Clock::now()));
-    codec_->release_runtime_graphs();
-    if (mem_saver) {
-        ar_->release_runtime_graphs();
-    }
-    return result;
-}
-
-Audio8TtsGenerationResult Audio8TtsGenerator::generate_frames(
-    const Audio8TtsRequest & request,
-    const std::vector<Audio8TtsCodes> & reference_codes,
-    const std::optional<Audio8TtsConversationTurn> & previous_turn,
-    bool mem_saver,
-    int64_t chunk_frames,
-    const AudioPieceCallback & on_audio) {
-    if (chunk_frames <= 0) {
-        throw std::runtime_error("Audio8 TTS generate_frames requires chunk_frames > 0");
-    }
-    if (!on_audio) {
-        throw std::runtime_error("Audio8 TTS generate_frames requires an audio callback");
-    }
-    engine::debug::trace_log_scalar("audio8_tts.request.has_reference", !request.references.empty());
-    engine::debug::trace_log_scalar("audio8_tts.request.reference_count", static_cast<int64_t>(request.references.size()));
-    engine::debug::trace_log_scalar("audio8_tts.request.text_chars", static_cast<int64_t>(request.text.size()));
-    engine::debug::trace_log_scalar("audio8_tts.request.has_previous_turn", previous_turn.has_value());
-    engine::debug::trace_log_scalar("audio8_tts.sampler.seed", request.generation.seed);
-    const auto prompt = prompt_builder_.build(request, reference_codes, previous_turn);
-
-    const int64_t codebooks = assets_->config.fast.num_codebooks;
-    const int64_t frame_length = assets_->config.codec.frame_length;
-    std::vector<int32_t> frame_major;
-    int64_t emitted_frames = 0;
-    Audio8TtsGenerationResult result;
-    result.audio.sample_rate = assets_->config.codec.sample_rate;
-    result.audio.channels = 1;
-
-    const auto emit_prefix = [&](int64_t frames) {
-        Audio8TtsCodes prefix;
-        prefix.codebooks = codebooks;
-        prefix.frames = frames;
-        prefix.codes.resize(static_cast<size_t>(codebooks * frames));
-        for (int64_t f = 0; f < frames; ++f) {
-            for (int64_t cb = 0; cb < codebooks; ++cb) {
-                prefix.codes[static_cast<size_t>(cb * frames + f)] = frame_major[static_cast<size_t>(f * codebooks + cb)];
-            }
-        }
-        const int64_t graph_frames = ((frames + kDecodeGraphBucketFrames - 1) / kDecodeGraphBucketFrames) * kDecodeGraphBucketFrames;
-        const auto decode_start = Clock::now();
-        auto decoded = codec_->decode(prefix, graph_frames);
-        engine::debug::timing_log_scalar(
-            "audio8_tts.stream_decode_ms",
-            engine::debug::elapsed_ms(decode_start, Clock::now()));
-        // The codec is causal, so the first emitted_frames * frame_length samples of this decode are the ones
-        // already sent; only the new tail goes out.
-        runtime::AudioBuffer piece;
-        piece.sample_rate = decoded.sample_rate;
-        piece.channels = 1;
-        piece.samples.assign(
-            decoded.samples.begin() + static_cast<std::ptrdiff_t>(emitted_frames * frame_length),
-            decoded.samples.end());
-        result.audio.samples.insert(result.audio.samples.end(), piece.samples.begin(), piece.samples.end());
-        emitted_frames = frames;
-        on_audio(std::move(piece));
-    };
-
-    const auto ar_start = Clock::now();
-    result.codes = ar_->generate(prompt, request.generation, [&](const std::vector<int32_t> & frame_codes) {
-        frame_major.insert(frame_major.end(), frame_codes.begin(), frame_codes.end());
-        // The newest frame is held back: when the phrase ends it is the terminal click and is dropped.
-        const int64_t safe_frames = static_cast<int64_t>(frame_major.size()) / codebooks - 1;
-        if (safe_frames - emitted_frames >= chunk_frames) {
-            emit_prefix(safe_frames);
-        }
-    });
-    engine::debug::trace_log_scalar("audio8_tts.generated.frames", result.codes.frames);
-    engine::debug::trace_log_scalar("audio8_tts.generated.codebooks", result.codes.codebooks);
-    engine::debug::timing_log_scalar(
-        "audio8_tts.ar_generate_ms",
-        engine::debug::elapsed_ms(ar_start, Clock::now()));
-
-    const int64_t total_frames = static_cast<int64_t>(frame_major.size()) / codebooks;
-    if (total_frames == 0) {
-        throw std::runtime_error("Audio8 TTS generated no frames");
-    }
-    if (total_frames - 1 > emitted_frames) {
-        emit_prefix(total_frames - 1);
-    }
     codec_->release_runtime_graphs();
     if (mem_saver) {
         ar_->release_runtime_graphs();

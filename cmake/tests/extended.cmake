@@ -1,5 +1,6 @@
 # Optional backend and extended integration tests.
 # Included only when ENGINE_BUILD_EXTENDED_TESTS is enabled.
+
 if (ENGINE_ENABLE_ANE)
     add_engine_test(ane_engine_test tests/unittests/test_ane_engine.cpp)
     set_tests_properties(ane_engine_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -271,9 +272,12 @@ target_include_directories(streaming_audio_input_test PRIVATE ${CMAKE_CURRENT_SO
 add_test(NAME streaming_audio_input_test COMMAND streaming_audio_input_test)
 
 # test-backend-ops
-if (ENGINE_ENABLE_WEBGPU OR ENGINE_ENABLE_CUDA)
+if (GGML_CPU OR ENGINE_ENABLE_WEBGPU OR ENGINE_ENABLE_CUDA)
     add_executable(test-backend-ops external/ggml/tests/test-backend-ops.cpp)
     target_link_libraries(test-backend-ops PRIVATE ggml Threads::Threads)
+    if (GGML_CPU_HAS_OPTIMIZED_V1)
+        target_compile_definitions(test-backend-ops PRIVATE GGML_CPU_OPTIMIZED_V1_SUPPORTED)
+    endif()
     if (NOT ENGINE_ENABLE_WEBGPU)
         set_target_properties(test-backend-ops PROPERTIES EXCLUDE_FROM_ALL TRUE)
     endif()

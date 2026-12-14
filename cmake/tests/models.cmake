@@ -1,6 +1,16 @@
 # Checkpoint-dependent model tests and manual model parity probes.
 # Included only when ENGINE_BUILD_MODEL_TESTS is enabled.
 
+# Haru checkpoint-level parity and conversation probes use the normal model objects.
+if (haru IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(haru_meanflow_parity tests/haru/meanflow_parity.cpp)
+    add_engine_test_target(haru_backbone_parity tests/haru/backbone_parity.cpp)
+    add_engine_test_target(haru_codec_parity tests/haru/codec_parity.cpp)
+    add_engine_test_target(haru_conversation_probe tests/haru/conversation_probe.cpp)
+    add_engine_test_target(haru_iq_ffn_parity tests/haru/iq_ffn_parity.cpp)
+    target_include_directories(haru_iq_ffn_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/community_models/haru)
+endif()
+
 # Checkpoint-dependent framework runtimes; invokes no model session.
 add_engine_test_target(framework_encoder_lifecycle_test tests/codecs/encoder_lifecycle.cpp)
 target_sources(framework_encoder_lifecycle_test PRIVATE app/cli/args.cpp)
@@ -72,6 +82,25 @@ if (audio8_asr IN_LIST AUDIOCPP_LINKED_MODELS)
         NAME test_audio8_asr_units
         COMMAND test_audio8_asr_units
     )
+endif()
+
+# audio8_tts
+if (audio8_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    set(AUDIOCPP_AUDIO8_TTS_TEST_MODEL
+        "${CMAKE_CURRENT_SOURCE_DIR}/models/Audio8-TTS-Realistic-0.6B-GGUF/audio8-tts-realistic-0.6b-q8_0.gguf"
+        CACHE FILEPATH "Local Audio8 TTS Realistic-Air GGUF for model tests")
+    add_engine_test(audio8_tts_decode_regressions_test
+        tests/audio8_tts/test_decode_regressions.cpp "${AUDIOCPP_AUDIO8_TTS_TEST_MODEL}")
+    set_tests_properties(audio8_tts_decode_regressions_test PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 300)
+    add_engine_test(audio8_tts_streaming_session_test
+        tests/audio8_tts/test_streaming_session.cpp "${AUDIOCPP_AUDIO8_TTS_TEST_MODEL}")
+    set_tests_properties(audio8_tts_streaming_session_test PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 300)
+    set(AUDIOCPP_AUDIO8_TTS_FALCON_TEST_MODEL "" CACHE FILEPATH "Optional Audio8 TTS Preview 0.1B Falcon GGUF")
+    if(AUDIOCPP_AUDIO8_TTS_FALCON_TEST_MODEL)
+        add_test(NAME audio8_tts_falcon_streaming_session_test
+            COMMAND audio8_tts_streaming_session_test "${AUDIOCPP_AUDIO8_TTS_FALCON_TEST_MODEL}")
+        set_tests_properties(audio8_tts_falcon_streaming_session_test PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 300)
+    endif()
 endif()
 
 # auk
@@ -171,6 +200,11 @@ if (chatterbox IN_LIST AUDIOCPP_LINKED_MODELS)
     # Manual parity probe: reference ids from tests/chatterbox/chatterbox_reference_ids.py.
     add_executable(chatterbox_cjk_tokens tests/chatterbox/chatterbox_cjk_tokens_main.cpp)
     target_link_libraries(chatterbox_cjk_tokens PRIVATE engine_runtime)
+endif()
+
+# confucius4_tts
+if (confucius4_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(confucius4_tokenizer_codepoints_test tests/confucius4_tts/tokenizer_codepoints.cpp)
 endif()
 
 # confucius4_r2t2
@@ -624,6 +658,11 @@ target_compile_definitions(index_tts_tn_corpus_test PRIVATE
     ENGINE_TEST_ASSET_ROOT="${ENGINE_UNITTEST_ASSET_ROOT}"
 )
 
+# Manual codepoint probes contain multilingual input literals.
+if (MSVC)
+    set_source_files_properties(tests/text/codepoint_frontends.cpp PROPERTIES COMPILE_OPTIONS /utf-8)
+endif()
+
 # inflect_v2
 if (inflect_v2 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(inflect_v2_frontend_test tests/unittests/test_inflect_v2_frontend.cpp)
@@ -631,6 +670,15 @@ endif()
 
 # irodori_tts
 if (irodori_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(irodori_codepoint_frontend_probe tests/irodori_tts/codepoint_frontend.cpp)
+    target_link_libraries(irodori_codepoint_frontend_probe PRIVATE utf8proc_vendor)
+    audiocpp_use_utf8_codepage(irodori_codepoint_frontend_probe)
+    add_engine_test_target(modernbert_lifecycle_test tests/irodori_tts/modernbert_lifecycle.cpp)
+    target_sources(modernbert_lifecycle_test PRIVATE app/cli/args.cpp)
+    target_include_directories(modernbert_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_engine_test_target(semantic_dac_vae_lifecycle_test tests/codecs/semantic_dac_vae_lifecycle.cpp)
+    target_sources(semantic_dac_vae_lifecycle_test PRIVATE app/cli/args.cpp)
+    target_include_directories(semantic_dac_vae_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_executable(irodori_schedule_test tests/irodori_tts/test_schedule.cpp)
     target_link_libraries(irodori_schedule_test PRIVATE engine_runtime ggml)
     add_test(NAME irodori_schedule_test COMMAND irodori_schedule_test --log)
@@ -657,8 +705,21 @@ if ("kitten_tts2" IN_LIST AUDIOCPP_LINKED_MODELS)
     target_link_libraries(kitten_tts2_session_probe PRIVATE engine_runtime)
 endif()
 
+# kale_tts
+if (kale_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(kale_tts_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+    target_compile_definitions(kale_tts_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_KALE=1)
+endif()
+
 # kokoro_tts
 if (kokoro_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(kokoro_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+    target_compile_definitions(kokoro_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_KOKORO=1
+        ENGINE_KOKORO_CASES="${CMAKE_CURRENT_SOURCE_DIR}/tests/kokoro_tts/multilingual_cases.json")
+    audiocpp_use_utf8_codepage(kokoro_codepoint_frontend_probe)
+    if (AUDIOCPP_STATIC_ESPEAK)
+        audiocpp_stage_espeak(kokoro_codepoint_frontend_probe)
+    endif()
     add_engine_test(kokoro_cpu_kernel_test tests/kokoro_tts/kokoro_cpu_kernel_test.cpp)
     add_engine_test_target(kokoro_g2p_probe tests/kokoro_tts/kokoro_g2p_probe.cpp)
     if (AUDIOCPP_STATIC_ESPEAK)
@@ -848,16 +909,31 @@ if (m5_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     target_include_directories(m5_tts_components PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
-# magenta_realtime_2
-if (magenta_realtime_2 IN_LIST AUDIOCPP_LINKED_MODELS)
+# magpie_tts
+if (magpie_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(magpie_codepoints_test tests/magpie_tts/codepoints_test.cpp)
+endif()
+
+# magenta_realtime_3
+if (magenta_realtime_3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_executable(magenta_realtime_3_lifecycle tests/magenta_realtime_3/lifecycle.cpp)
+    target_link_libraries(magenta_realtime_3_lifecycle PRIVATE engine_runtime ggml)
+endif()
+
+# magenta_realtime_2 / magenta_realtime_3 shared codec and session checks
+if (magenta_realtime_2 IN_LIST AUDIOCPP_LINKED_MODELS OR magenta_realtime_3 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(magenta_codec_parity tests/magenta_realtime_2/codec_parity.cpp)
     target_link_libraries(magenta_codec_parity PRIVATE engine_runtime ggml)
+    add_executable(magenta_validation tests/magenta_realtime_2/validation.cpp)
+    target_link_libraries(magenta_validation PRIVATE engine_runtime ggml)
+endif()
+
+# magenta_realtime_2
+if (magenta_realtime_2 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(magenta_greedy_parity tests/magenta_realtime_2/greedy_parity.cpp)
     target_link_libraries(magenta_greedy_parity PRIVATE engine_runtime ggml)
     add_executable(magenta_musiccoca_parity tests/magenta_realtime_2/musiccoca_parity.cpp)
     target_link_libraries(magenta_musiccoca_parity PRIVATE engine_runtime ggml)
-    add_executable(magenta_validation tests/magenta_realtime_2/validation.cpp)
-    target_link_libraries(magenta_validation PRIVATE engine_runtime ggml)
 endif()
 
 # mimi_latent_decoder_lifecycle
@@ -877,6 +953,9 @@ endif()
 
 # ming3_tts
 if ("ming3_tts" IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(ming3_tts_codepoint_session_probe tests/text/codepoint_sessions.cpp)
+    target_compile_definitions(ming3_tts_codepoint_session_probe PRIVATE TEXT_CODEPOINT_SESSION_MING=1)
+    audiocpp_use_utf8_codepage(ming3_tts_codepoint_session_probe)
     add_executable(ming3_tts_component_parity EXCLUDE_FROM_ALL tests/ming3_tts/component_parity.cpp)
     target_link_libraries(ming3_tts_component_parity PRIVATE engine_runtime ggml)
 endif()
@@ -1051,6 +1130,12 @@ endif()
 
 # cohere_asr2
 if (cohere_asr2 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(cohere_asr2_batch_test tests/cohere_asr2/batch_test.cpp)
+    target_include_directories(cohere_asr2_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/unittests)
+    target_sources(cohere_asr2_batch_test PRIVATE app/cli/args.cpp)
+    if(MSVC)
+        target_compile_options(cohere_asr2_batch_test PRIVATE /utf-8)
+    endif()
     add_engine_test_target(cohere_asr2_reference_test tests/cohere_asr2/reference_test.cpp)
     target_include_directories(cohere_asr2_reference_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_sources(cohere_asr2_reference_test PRIVATE app/cli/args.cpp)
@@ -1082,6 +1167,9 @@ endif()
 
 # omnivoice
 if (omnivoice IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(omnivoice_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+    target_compile_definitions(omnivoice_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_OMNIVOICE=1)
+    audiocpp_use_utf8_codepage(omnivoice_codepoint_frontend_probe)
     set(AUDIOCPP_OMNIVOICE_TEST_MODEL "" CACHE PATH "Local OmniVoice model directory for integration tests")
     add_engine_test_target(omnivoice_batch_parity_test tests/omnivoice/batch_parity_test.cpp)
     if (AUDIOCPP_OMNIVOICE_TEST_MODEL)
@@ -1177,6 +1265,12 @@ endif()
 if ("plapre" IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(plapre_codec_parity EXCLUDE_FROM_ALL tests/plapre/codec_parity.cpp)
     target_link_libraries(plapre_codec_parity PRIVATE engine_runtime ggml)
+endif()
+
+# piper_tts
+if (piper_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(piper_tts_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+    target_compile_definitions(piper_tts_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_PIPER=1)
 endif()
 
 # pocket_tts
@@ -1346,6 +1440,10 @@ endif()
 add_engine_test(streaming_asr_session_test tests/unittests/test_streaming_asr_session.cpp)
 
 # supertonic
+if (supertonic IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(supertonic_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+    target_compile_definitions(supertonic_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_SUPERTONIC=1)
+endif()
 add_engine_test(supertonic_vector_convnext_exp_test tests/unittests/test_supertonic_vector_convnext_exp.cpp)
 
 # tdt_decoder_duration_loop
@@ -1423,6 +1521,11 @@ if (voice_isolator IN_LIST AUDIOCPP_LINKED_MODELS)
     target_include_directories(test_voice_isolator_reference PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/unittests)
     add_engine_test(voice_isolator_domain_test tests/voice_isolator/test_domain.cpp)
+endif()
+
+# Shared VoxCPM tokenizer/codepoint parity probe.
+if (voxcpm1 IN_LIST AUDIOCPP_LINKED_MODELS AND voxcpm2 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(voxcpm_tokenizer_codepoints_test tests/voxcpm/tokenizer_codepoints.cpp)
 endif()
 
 # voxcpm2
@@ -1504,6 +1607,7 @@ target_compile_definitions(zipenhancer_utility_test PRIVATE
 
 # zipvoice
 if (zipvoice IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(zipvoice_codepoints_test tests/zipvoice/codepoints_test.cpp)
     add_executable(zipvoice_parity tests/zipvoice/zipvoice_parity_main.cpp)
     target_link_libraries(zipvoice_parity PRIVATE engine_runtime ggml)
     target_include_directories(zipvoice_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -1600,4 +1704,63 @@ if (yingmusic_singer_plus IN_LIST AUDIOCPP_LINKED_MODELS)
         tests/yingmusic_singer_plus/components.cpp app/cli/args.cpp)
     target_link_libraries(yingmusic_singer_plus_components PRIVATE engine_runtime ggml)
     target_include_directories(yingmusic_singer_plus_components PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
+if(ace_music IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(ace_music_reference tests/ace_music/reference.cpp)
+    target_sources(ace_music_reference PRIVATE app/cli/args.cpp)
+    target_include_directories(ace_music_reference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_engine_test_target(ace_music_lifecycle tests/ace_music/lifecycle.cpp)
+    target_sources(ace_music_lifecycle PRIVATE app/cli/args.cpp)
+    target_include_directories(ace_music_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
+if(longcat_audiodit2 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(longcat_audiodit2_reference tests/longcat_audiodit2/reference.cpp)
+    target_sources(longcat_audiodit2_reference PRIVATE app/cli/args.cpp)
+    target_include_directories(longcat_audiodit2_reference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_engine_test_target(wav_vae_lifecycle_test tests/codecs/wav_vae_lifecycle.cpp)
+    target_sources(wav_vae_lifecycle_test PRIVATE app/cli/args.cpp)
+    target_include_directories(wav_vae_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
+# Shared codepoint migration checks, using both models' installed resources.
+if (audio8_tts IN_LIST AUDIOCPP_LINKED_MODELS AND chatterbox IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(text_codepoint_models_test tests/text/codepoint_models.cpp)
+endif()
+
+# miotts
+if ("miotts" IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(miotts_codepoint_session_probe tests/text/codepoint_sessions.cpp)
+    target_compile_definitions(miotts_codepoint_session_probe PRIVATE TEXT_CODEPOINT_SESSION_MIO=1)
+    audiocpp_use_utf8_codepage(miotts_codepoint_session_probe)
+endif()
+
+if (pocket_tts IN_LIST AUDIOCPP_LINKED_MODELS AND pocket_tts_small IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(pocket_codepoint_frontend_probe tests/text/codepoint_sessions.cpp)
+    target_compile_definitions(pocket_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_SESSION_POCKET=1
+        ENGINE_TEST_ASSET_ROOT="${ENGINE_UNITTEST_ASSET_ROOT}")
+    target_include_directories(pocket_codepoint_frontend_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/llama_tokenizer)
+    audiocpp_use_utf8_codepage(pocket_codepoint_frontend_probe)
+endif()
+
+if (fireredtts3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(fireredtts3_codepoint_session_probe tests/text/codepoint_sessions.cpp)
+    target_compile_definitions(fireredtts3_codepoint_session_probe PRIVATE TEXT_CODEPOINT_SESSION_FIRERED=1)
+    audiocpp_use_utf8_codepage(fireredtts3_codepoint_session_probe)
+endif()
+
+foreach(model IN ITEMS sanotts sopro_tts f5_tts inflect_v2 kitten_tts vieneu_v3_turbo reverb soprano_tts zonos3 fish_drama3)
+    if (model IN_LIST AUDIOCPP_LINKED_MODELS)
+        string(TOUPPER "${model}" model_macro)
+        add_engine_test_target(${model}_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
+        target_compile_definitions(${model}_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_${model_macro}=1)
+    endif()
+endforeach()
+if (TARGET f5_tts_codepoint_frontend_probe)
+    target_compile_definitions(f5_tts_codepoint_frontend_probe PRIVATE F5_MEL_TEST=1)
+endif()
+if (TARGET fish_drama3_codepoint_frontend_probe)
+    target_include_directories(fish_drama3_codepoint_frontend_probe PRIVATE external/utf8proc)
+    target_compile_definitions(fish_drama3_codepoint_frontend_probe PRIVATE UTF8PROC_STATIC)
 endif()

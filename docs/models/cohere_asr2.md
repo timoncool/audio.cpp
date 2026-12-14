@@ -63,6 +63,28 @@ custom output `cohere_asr2.alignment.v1` reports `alignment_error` and
 `unaligned_words`. Infeasible boundary refinement retains the CTC times and
 reports the reason in the same output. Punctuation without CTC labels is omitted.
 
+## Native offline batching
+
+Both variants implement `IBatchedOfflineVoiceTaskSession::run_batch()`. The
+encoder processes recordings together; decoder steps process independent
+recordings, with separate KV state, valid lengths, prompts and completion.
+Beam hypotheses stay within their own recording. The result callback publishes
+each recording when its final chunk finishes.
+
+Requests may use different languages, transcript modes, timestamp settings,
+token limits and chunking. Requests with different beam counts are grouped by
+decoder shape; long recordings advance through chunk rounds. Forced alignment
+also supports native batching. Batch-of-one uses the existing single-request path.
+This is fixed offline batching, not continuous admission of new requests.
+Graphs are session-owned and reused through a bounded two-entry batch cache,
+separate from the single-request graph cache. Batch memory grows with the number
+of recordings, padded audio length, beam count and requested KV capacity.
+
+The existing server `POST /v1/batches/transcriptions` endpoint accepts repeated
+multipart `file` fields and returns indexed results as SSE. Its request options
+apply to all uploaded files. Native C++ callers can supply different options for
+each request. Streaming sessions continue to process one stream at a time.
+
 ## Streaming
 
 Use `--mode streaming` for chunk-based transcription. Both uploaded audio and
@@ -120,3 +142,18 @@ Use `--type bf16` to preserve BF16 matrix weights. Convolution and normalization
 operations use the framework's supported compute types.
 Alignment-head weights remain F32 in both packages, matching official inference.
 Packages converted before timestamp support must be updated or reconverted.
+
+### Provisional low-latency updates
+
+Opt in with `streaming_partial_interval_sec=0.5` for provisional transcript
+snapshots every 500 ms of received audio. The existing chunk duration remains
+the retained decoding context and commit policy, not the partial-update interval.
+The interval accepts zero (off), or 0.02 to 5 seconds; intervals shorter than
+one source sample are rejected. Snapshots can revise unfinished words; committed
+text and the final result keep the existing chunk-based behavior. No future audio is used. The default zero
+disables partial decoding and retains existing behavior. More frequent snapshots
+require additional encoder/decoder execution on the buffered audio.
+
+For an older GGUF whose embedded spec predates this option, explicitly select
+`--model-spec-override model_specs/cohere_asr2.json` from the updated checkout.
+The default path continues to accept existing GGUFs without an override.

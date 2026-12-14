@@ -3,6 +3,13 @@ import rawParams from '../../../configs/model_params.json';
 import type { CatalogEntry, InstallPackageChoice, ParamSpec } from './types';
 import type { ModelPackageSize } from './api';
 
+// First matching rule selects the catalog variants for configured paths.
+// Put path-specific variants before a family's default entry list.
+export const configuredModelVariants: Array<{ family: string; path?: RegExp; entryIds: string[] }> = [
+  { family: 'yue2', path: /yue2-rs-ftw-4\.6b-/i, entryIds: ['yue2-rs-ftw'] },
+  { family: 'yue2', entryIds: ['yue2'] }
+];
+
 // Static paths are display/install placeholders. Managed loads use the server's
 // model-local resolution, including both option scopes.
 export function withPackageLoadTarget(choice: InstallPackageChoice, row?: ModelPackageSize): InstallPackageChoice {
@@ -65,7 +72,8 @@ const specsByFamily = new Map(Object.values(specModules).map((spec) => [spec.fam
 export const modelCapabilities = Object.fromEntries(Object.values(specModules).map(spec =>
   [spec.family, [...new Set(Object.values(spec.capabilities || {}).flat())]])) as Record<string, string[]>;
 const exposeAllGgufPackageFamilies = new Set([
-  'gigaedge_tts', 'bs_roformer', 'qwen_audio_jev',
+  'longcat_audiodit2', 'magenta_realtime_3',
+  'ace_music', 'gigaedge_tts', 'bs_roformer', 'qwen_audio_jev',
   'zonos2', 'zonos3',
   'fluid_speech', 'haas_asr', 'lfm_d1_omni', 'nemotron_transcribe', 'phonon2_asr',
   'pocket_tts_small', 'realtime_reuse', 'underdog_bark3', 'lfm3_audio',
@@ -296,8 +304,10 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
       }));
   }
   if (entry.family === 'yue2') {
+    const standalone = entry.download_id?.startsWith('yue2_rs_ftw_') === true;
     const related = packages.filter((candidate) =>
-      candidate.family === entry.family && candidate.format === 'gguf');
+      candidate.family === entry.family && candidate.format === 'gguf' &&
+      candidate.id.startsWith('yue2_rs_ftw_') === standalone);
     const order = new Map([
       ['yue2_main_q8_0', 0],
       ['yue2_main_q4_0', 1],

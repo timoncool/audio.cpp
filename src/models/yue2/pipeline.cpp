@@ -206,13 +206,24 @@ public:
         }
         ensure_ar();
         const auto neg = negative_prefix(request, tokenizer, out.plan.abc_ids);
+        std::vector<int32_t> style_prefix;
+        if (request.lyrics_guidance_scale >= 0.0F &&
+            request.lyrics_guidance_scale != request_guidance_scale(request)) {
+            auto style_request = request;
+            style_request.lyrics.clear();
+            style_prefix = token_prefixes(style_request, tokenizer, out.plan.abc_ids);
+            if (style_request.cot != Yue2CotMode::Off && style_request.abc.empty()) {
+                style_prefix.push_back(kAbcEndToken);
+                style_prefix.push_back(kMusicStartToken);
+            }
+        }
         out.tokens = ar->generate_cfg(
             out.plan.prefix,
             neg,
             semantic_window(request.generation),
             request_guidance_scale(request),
             request.seed,
-            forced);
+            forced, style_prefix, request.lyrics_guidance_scale);
         out.truncated = static_cast<int64_t>(out.tokens.size()) >= request.generation.semantic.max_tokens;
         engine::debug::timing_log_scalar("yue2.semantic.tokens", out.tokens.size());
         engine::debug::timing_log_scalar("yue2.semantic.truncated", out.truncated);
@@ -278,7 +289,7 @@ public:
             return audio;
         }
 
-        const int64_t total_output_frames = frames * ratio - 64;
+        const int64_t total_output_frames = frames * ratio + assets->config.vae.decode_output_offset;
         if (total_output_frames <= 0) {
             throw std::runtime_error("Yue2 VAE output frame count is invalid");
         }
@@ -459,6 +470,9 @@ private:
         config.audio_channels = assets->config.vae.channels;
         config.encoder_latent_dim = assets->config.vae.encoder_latent_dim;
         config.decoder_latent_dim = assets->config.vae.latent_dim;
+        config.decoder_pre_units = assets->config.vae.decoder_pre_units;
+        config.decoder_extra_units = assets->config.vae.decoder_extra_units;
+        config.decoder_output_padding = assets->config.vae.decoder_output_padding;
         config.encoder_prefix = "encoder";
         config.decoder_prefix = "decoder";
         codecs::OobleckAudioVaeRuntimeOptions options;

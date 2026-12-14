@@ -85,7 +85,6 @@ checkpoint or session setting, or leaves the optional value unset as described.
 | `max_tokens` | `int` | `1024` | Maximum semantic tokens to generate; default 1024. Zero selects the default. Declared range: minimum 0. |
 | `text_chunk_size` | `int` | `200` | Maximum characters per generated text chunk; default 200. Declared range: minimum 1. |
 | `text_chunk_mode` | `word_budget`, `tag_aware`, `japanese`, `endline` | `word_budget` | Framework text chunking mode. |
-| `stream_chunk_frames` | `int` | `0` | Streaming sessions only. When greater than zero, audio is sent every N codec frames (1 frame = 2048 samples, about 46 ms at 44.1 kHz) while a text chunk is still being generated, instead of once per text chunk. The last frame of every text chunk is the codec's terminal click; only in this mode the engine drops it. Zero or absent keeps the per-chunk behavior unchanged. Negative values are rejected. In the server's SSE stream every `speech.audio.delta` carries `"chunk":"chunk_<i>"` (text chunk `i`, whole phrase, terminal click still in it) or, with this option, `"chunk":"chunk_<i>_<j>"` (piece `j` of text chunk `i`, click already dropped). Declared range: minimum 0. |
 | `top_p` | `float` | `0.8` | Top-p sampling value in (0, 1]; default 0.8. Declared range: minimum 0.0, maximum 1.0. |
 | `top_k` | `int` | `30` | Top-k sampling value; default 30. Declared range: minimum 1. |
 | `temperature` | `float` | `0.8` | Semantic-token sampling temperature in (0, 2); default 0.8. Declared range: minimum 0.0, maximum 2.0. |
@@ -96,6 +95,7 @@ checkpoint or session setting, or leaves the optional value unset as described.
 
 | Option | Type / values | Default | Description |
 |---|---|---|---|
+| `audio8_tts.incremental_streaming` | `bool` | `false` | Emit PCM within each text segment in streaming mode. |
 | `audio8_tts.mem_saver` | `bool` | `false` | Release cached AR runtime graphs after each request; default false. |
 | `audio8_tts.reference_cache_slots` | `int` | `1` | Prepared reference-audio cache slots; default 1. Declared range: minimum 0. |
 | `audio8_tts.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | AR matmul weight storage type; default native. |
@@ -143,6 +143,33 @@ temperature, and re-sampled with a high-stability fallback distribution when
 the drawn token repeats within a sliding window, which suppresses the
 looping artifacts typical of small AR speech models. Long inputs are split
 into word-budget chunks (default 200 characters) and concatenated.
+
+## Streaming
+
+Use `--mode streaming --out-dir chunks --out speech.wav` with the synthesis
+command above. By default, Audio8 emits one PCM event per text segment.
+To receive audio before a segment is complete, add
+`--session-option audio8_tts.incremental_streaming=true`. On the server, set
+`"session_options": {"audio8_tts.incremental_streaming": true}` on the
+streaming model entry. This setting has no effect on offline synthesis.
+
+An older GGUF works with the current runtime catalog. If the selected
+model spec predates this option, it will reject the key. Use
+`--model-spec-override /path/to/model_specs/audio8_tts.json` with the updated
+file, or set `model_spec_override` on the server model entry.
+
+With this option enabled, each pull advances DualAR by up to 12 codec frames (about
+557 ms of speech) within the current text segment. A short segment may fit
+in one event. The decoder keeps each layer's attention and convolution
+history until the segment ends. The last event excludes graph padding.
+
+As before, named chunk files and the server's PCM stream contain raw speech.
+The final streaming WAV also fades and inserts silence between **text**
+segments. There are no added pauses between codec blocks. Playback may
+need buffering on slower devices.
+
+See Edge0's [Realistic-Air streaming reference](https://github.com/Edge0-AI/Audio8_TTS/blob/7ccb2fa2f306de79077d1372d9ab18ab65dbe4cd/guides/llama-cpp.md)
+for the incremental decoding approach.
 
 ## Architecture
 

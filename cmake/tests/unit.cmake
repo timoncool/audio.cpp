@@ -52,6 +52,7 @@ if (AUDIOCPP_BUILD_C_API)
         set_tests_properties(audiocpp_c_api_exports PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     add_engine_test(capi_session_backend_test tests/unittests/test_capi_session_backend.cpp)
+    add_engine_test(capi_session_batch_test tests/unittests/test_capi_session_batch.cpp)
     add_engine_test(capi_stream_callback_test tests/unittests/test_capi_stream_callback.cpp)
 endif()
 
@@ -68,6 +69,11 @@ endif()
 
 # chinese_normalization
 add_engine_test(chinese_normalization_test tests/unittests/test_chinese_normalization.cpp)
+
+# Dictionary lookup and phrase matching, without model packages.
+add_engine_test(mandarin_pinyin_test tests/unittests/test_mandarin_pinyin.cpp --log)
+audiocpp_use_utf8_codepage(mandarin_pinyin_test)
+target_link_libraries(mandarin_pinyin_test PRIVATE Threads::Threads)
 
 # chinese_variant
 add_engine_test(chinese_variant_test tests/unittests/test_chinese_variant.cpp)
@@ -187,10 +193,11 @@ if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(fish_audio_text_chunk_mode_test tests/fish_audio/text_chunk_mode_test.cpp)
 endif()
 
-# Expert quantization, reference caching and sampling (Drama3)
+# Expert quantization, LoRA switching, reference caching and sampling (Drama3)
 if (fish_drama3 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(fish_drama3_expert_quantization_test
         tests/fish_drama3/expert_quantization_test.cpp)
+    add_engine_test(fish_drama3_lora_test tests/fish_drama3/lora_test.cpp)
     add_engine_test(fish_drama3_reference_cache_test tests/fish_drama3/reference_cache_test.cpp)
     add_engine_test(fish_drama3_sampler_test tests/fish_drama3/sampler_test.cpp --log)
 endif()
@@ -375,10 +382,12 @@ if (nemo_conformer_ctc IN_LIST AUDIOCPP_LINKED_MODELS)
     target_compile_definitions(nemo_conformer_ctc_test PRIVATE ENGINE_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-# Streaming frame scheduling, frontend state and the embedding artifact (Nemotron Diarization)
+# Streaming frame scheduling, frontend state, offline feature blocks and the embedding artifact (Nemotron Diarization)
 if (nemotron_3_diar IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(nemotron_3_diar_streaming_test tests/nemotron_3_diar/streaming_schedule_test.cpp)
     add_engine_test(nemotron_3_diar_embedding_artifact_test tests/nemotron_3_diar/embedding_artifact_test.cpp)
+    add_engine_test(nemotron_3_diar_offline_feature_block_test
+        tests/nemotron_3_diar/offline_feature_block_test.cpp)
 endif()
 
 # Speaker tagging and word-event assembly (Nemotron ASR)
@@ -452,6 +461,15 @@ target_include_directories(prepared_graph_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 
 # quantize_chunking
 add_engine_test(quantize_chunking_test tests/unittests/test_quantize_chunking.cpp)
+
+# Voice-clone speaker mel and reference-audio resampling (Qwen3-TTS)
+if (qwen3_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(qwen3_tts_clone_frontend_test tests/qwen3_tts/test_clone_frontend.cpp mel)
+    target_include_directories(qwen3_tts_clone_frontend_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen3_tts)
+    add_test(NAME qwen3_tts_reference_resample_test COMMAND qwen3_tts_clone_frontend_test resample)
+    set_tests_properties(qwen3_tts_reference_resample_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # recipe
 add_engine_test(recipe_test tests/unittests/test_recipe.cpp)
@@ -543,6 +561,21 @@ target_link_libraries(server_detail_stream_test PRIVATE Threads::Threads)
 if (WIN32)
     target_link_libraries(server_detail_stream_test PRIVATE ws2_32)
 endif()
+get_target_property(server_multipart_detail_sources audiocpp_server SOURCES)
+list(FILTER server_multipart_detail_sources EXCLUDE REGEX "app/server/(main|model_installer)\\.cpp$")
+list(FILTER server_multipart_detail_sources EXCLUDE REGEX "audiocpp_server_frontends")
+add_executable(server_multipart_detail_options_test
+    tests/unittests/test_server_multipart_detail_options.cpp ${server_multipart_detail_sources})
+target_include_directories(server_multipart_detail_options_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/app/server
+    "${AUDIOCPP_SERVER_TEST_GENERATED_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(server_multipart_detail_options_test PRIVATE engine_runtime ggml Threads::Threads)
+if (WIN32)
+    target_link_libraries(server_multipart_detail_options_test PRIVATE ws2_32)
+endif()
+add_test(NAME server_multipart_detail_options_test COMMAND server_multipart_detail_options_test)
+set_tests_properties(server_multipart_detail_options_test PROPERTIES TIMEOUT 60)
 set(AUDIOCPP_SERVER_OMP_TEST_GENERATED_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/generated/server_omp_threads_test")
 file(MAKE_DIRECTORY "${AUDIOCPP_SERVER_OMP_TEST_GENERATED_DIR}")
@@ -650,12 +683,17 @@ add_engine_test(streaming_linear_resampler_test tests/unittests/test_streaming_l
 # subtitle_formatter
 add_engine_test(subtitle_formatter_test tests/unittests/test_subtitle_formatter.cpp)
 
+add_engine_test(text_codepoints_test tests/unittests/test_text_codepoints.cpp --log)
+audiocpp_use_utf8_codepage(text_codepoints_test)
+
 # text_chunking
 add_engine_test(text_chunking_test tests/unittests/test_text_chunking.cpp)
 
 # text_normalization
 add_engine_test(text_normalization_test tests/unittests/test_text_normalization.cpp)
 add_engine_test(text_normalization_frontend_test tests/unittests/test_text_normalization_frontend.cpp --log)
+add_engine_test(text_preparation_test tests/unittests/test_text_preparation.cpp --log)
+audiocpp_use_utf8_codepage(text_preparation_test)
 
 # Text rules, source-filter math and graph-cache behavior (Tiny Voca)
 if (tiny_voca IN_LIST AUDIOCPP_LINKED_MODELS)
@@ -766,3 +804,11 @@ endif()
 
 # hift_vocoder: the vocoder's conv1d_direct path against its ggml_conv_1d graphs (generated weights)
 add_engine_test(hift_vocoder_direct_test tests/unittests/test_hift_vocoder_direct.cpp)
+
+# Stateless Korean Unicode decomposition and academic transliteration
+add_engine_test(korean_hangul_test tests/unittests/test_korean_hangul.cpp --log)
+target_include_directories(korean_hangul_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/utf8proc)
+target_compile_definitions(korean_hangul_test PRIVATE UTF8PROC_STATIC)
+if(MSVC)
+    target_compile_options(korean_hangul_test PRIVATE /utf-8)
+endif()

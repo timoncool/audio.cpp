@@ -1,12 +1,16 @@
 #include "engine/models/magpie_tts/tokenizer_text.h"
+#include "engine/framework/text/text_normalization.h"
 
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/mandarin_pinyin_reader.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <regex>
@@ -36,11 +40,6 @@ struct IpaConfig {
     double phoneme_probability = 1.0;
 };
 
-struct Utf8Char {
-    uint32_t codepoint = 0;
-    std::string text;
-};
-
 std::string read_file(const fs::path & path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -51,78 +50,16 @@ std::string read_file(const fs::path & path) {
     return ss.str();
 }
 
-std::vector<std::string> split_utf8(const std::string & text) {
-    std::vector<std::string> out;
-    for (size_t i = 0; i < text.size();) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        size_t n = 1;
-        if ((c & 0xe0U) == 0xc0U) {
-            n = 2;
-        } else if ((c & 0xf0U) == 0xe0U) {
-            n = 3;
-        } else if ((c & 0xf8U) == 0xf0U) {
-            n = 4;
-        }
-        if (i + n > text.size()) {
-            n = 1;
-        }
-        out.push_back(text.substr(i, n));
-        i += n;
-    }
-    return out;
-}
-
-std::vector<Utf8Char> decode_utf8_chars(const std::string & text) {
-    std::vector<Utf8Char> result;
-    for (size_t i = 0; i < text.size();) {
-        const auto first = static_cast<unsigned char>(text[i]);
-        size_t length = 1;
-        uint32_t codepoint = first;
-        if ((first & 0xe0U) == 0xc0U && i + 1 < text.size()) {
-            length = 2;
-            codepoint = first & 0x1fU;
-        } else if ((first & 0xf0U) == 0xe0U && i + 2 < text.size()) {
-            length = 3;
-            codepoint = first & 0x0fU;
-        } else if ((first & 0xf8U) == 0xf0U && i + 3 < text.size()) {
-            length = 4;
-            codepoint = first & 0x07U;
-        }
-        bool valid = length > 1;
-        for (size_t j = 1; j < length && valid; ++j) {
-            const auto continuation = static_cast<unsigned char>(text[i + j]);
-            valid = (continuation & 0xc0U) == 0x80U;
-            codepoint = (codepoint << 6U) | (continuation & 0x3fU);
-        }
-        if (!valid && length > 1) {
-            length = 1;
-            codepoint = first;
-        }
-        result.push_back({codepoint, text.substr(i, length)});
-        i += length;
-    }
-    return result;
-}
-
-bool is_han(uint32_t value) {
-    return value == 0x3007 || (value >= 0xe815 && value <= 0xe864) || value == 0xfa18 ||
-           (value >= 0x3400 && value <= 0x4dbf) || (value >= 0x4e00 && value <= 0x9fff) ||
-           (value >= 0xf900 && value <= 0xfaff) || (value >= 0x20000 && value <= 0x2a6df) ||
-           (value >= 0x2a703 && value <= 0x2b73f) || (value >= 0x2b740 && value <= 0x2b81d) ||
-           (value >= 0x2b825 && value <= 0x2bf6e) || (value >= 0x2c029 && value <= 0x2ce93) ||
-           value == 0x2d016 || (value >= 0x2d11b && value <= 0x2ebd9) ||
-           (value >= 0x2f80a && value <= 0x2fa1f) || (value >= 0x30000 && value <= 0x3134a) ||
-           (value >= 0x300f7 && value <= 0x31288) || value == 0x30edd || value == 0x30ede ||
-           (value >= 0x31350 && value <= 0x32389);
-}
-
-bool is_ascii_alnum(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
+// The Mandarin dictionary's accepted character ranges, including its PUA readings.
+const text::CodepointMatchOptions kMandarinCharacters{{
+    {0x3007, 0x3007}, {0xE815, 0xE864}, {0x3400, 0x4DBF}, {0x4E00, 0x9FFF},
+    {0xF900, 0xFAFF}, {0x20000, 0x2A6DF}, {0x2A703, 0x2B73F}, {0x2B740, 0x2B81D},
+    {0x2B825, 0x2BF6E}, {0x2C029, 0x2CE93}, {0x2D016, 0x2D016}, {0x2D11B, 0x2EBD9},
+    {0x2F80A, 0x2FA1F}, {0x30000, 0x3134A}, {0x31350, 0x32389}}};
 
 std::string ascii_upper(std::string text) {
     std::string out;
-    for (const auto & ch : split_utf8(text)) {
+    for (const auto & ch : text::split_codepoints(text)) {
         if (ch.size() == 1) {
             const auto c = static_cast<unsigned char>(ch[0]);
             out.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - 32U) : static_cast<char>(c));
@@ -153,15 +90,6 @@ std::string ascii_upper(std::string text) {
 
 std::string set_grapheme_case(const std::string & text, const std::string & mode) {
     return mode == "upper" ? ascii_upper(text) : text;
-}
-
-std::string replace_all(std::string text, const std::string & from, const std::string & to) {
-    size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-        text.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-    return text;
 }
 
 std::vector<std::string> default_punct() {
@@ -407,7 +335,7 @@ std::vector<int32_t> encode_char_tokens(
     }
 
     std::vector<std::string> symbols;
-    for (const auto & c : split_utf8(replace_all(text, "’", "'"))) {
+    for (const auto & c : text::split_codepoints(text::replace_all(text, "’", "'"))) {
         if (c == " ") {
             if (!symbols.empty() && symbols.back() != " ") {
                 symbols.push_back(c);
@@ -480,18 +408,20 @@ public:
 
     std::vector<int32_t> encode(const std::string & raw_text) const {
         std::vector<std::string> pinyin;
-        const auto chars = decode_utf8_chars(ascii_upper(raw_text));
+        const auto chars = text::split_codepoints(ascii_upper(raw_text));
         for (size_t begin = 0; begin < chars.size();) {
-            const bool han = is_han(chars[begin].codepoint);
+            const bool han = text::process_codepoints(chars[begin], kMandarinCharacters);
             size_t end = begin + 1;
-            while (end < chars.size() && is_han(chars[end].codepoint) == han) {
+            while (end < chars.size() && text::process_codepoints(chars[end], kMandarinCharacters) == han) {
                 ++end;
             }
             if (han) {
-                append_han_pinyin(chars, begin, end, pinyin);
+                const auto span = text::slice_codepoints(chars, begin, end - begin);
+                auto readings = pinyin_reader_->read_text(span);
+                pinyin.insert(pinyin.end(), std::make_move_iterator(readings.begin()), std::make_move_iterator(readings.end()));
             } else {
                 for (size_t index = begin; index < end; ++index) {
-                    pinyin.push_back(chars[index].text);
+                    pinyin.push_back(chars[index]);
                 }
             }
             begin = end;
@@ -543,9 +473,7 @@ public:
 private:
     fs::path root_;
     fs::path data_dir_;
-    std::unordered_map<uint32_t, std::string> character_pinyin_;
-    std::unordered_map<std::string, std::vector<std::string>> phrase_pinyin_;
-    size_t max_phrase_chars_ = 0;
+    std::optional<engine::text::MandarinPinyinReader> pinyin_reader_;
     std::unordered_map<std::string, std::vector<std::string>> phonemes_;
     std::unordered_map<std::string, int32_t> token_to_id_;
 
@@ -558,45 +486,11 @@ private:
         if (phoneme_path.empty()) {
             throw std::runtime_error("MagpieTTS Mandarin pinyin dictionary is missing");
         }
-        load_chars(data_dir_ / "pinyin_chars.tsv");
-        load_phrases(data_dir_ / "pinyin_phrases.tsv");
+        pinyin_reader_.emplace(data_dir_ / "pinyin_chars.tsv", data_dir_ / "pinyin_phrases.tsv");
         load_phonemes(phoneme_path);
         const auto tokens = exact_mandarin_tokens();
         for (size_t index = 0; index < tokens.size(); ++index) {
             token_to_id_[tokens[index]] = 733 + static_cast<int32_t>(index);
-        }
-    }
-
-    void load_chars(const fs::path & path) {
-        std::ifstream input(path);
-        if (!input) {
-            throw std::runtime_error("failed to read " + path.string());
-        }
-        std::string line;
-        while (std::getline(input, line)) {
-            const auto tab = line.find('\t');
-            if (tab == std::string::npos) {
-                continue;
-            }
-            const auto codepoint = static_cast<uint32_t>(std::stoul(line.substr(0, tab), nullptr, 16));
-            character_pinyin_[codepoint] = line.substr(tab + 1);
-        }
-    }
-
-    void load_phrases(const fs::path & path) {
-        std::ifstream input(path);
-        if (!input) {
-            throw std::runtime_error("failed to read " + path.string());
-        }
-        std::string line;
-        while (std::getline(input, line)) {
-            const auto tab = line.find('\t');
-            if (tab == std::string::npos) {
-                continue;
-            }
-            const std::string phrase = line.substr(0, tab);
-            phrase_pinyin_[phrase] = split_ascii_words(line.substr(tab + 1));
-            max_phrase_chars_ = std::max(max_phrase_chars_, decode_utf8_chars(phrase).size());
         }
     }
 
@@ -626,34 +520,7 @@ private:
         }
     }
 
-    void append_han_pinyin(
-        const std::vector<Utf8Char> & chars,
-        size_t begin,
-        size_t end,
-        std::vector<std::string> & output) const {
-        for (size_t position = begin; position < end;) {
-            size_t matched_length = 0;
-            const std::vector<std::string> * matched = nullptr;
-            std::string candidate;
-            const size_t limit = std::min(end, position + max_phrase_chars_);
-            for (size_t cursor = position; cursor < limit; ++cursor) {
-                candidate += chars[cursor].text;
-                const auto found = phrase_pinyin_.find(candidate);
-                if (found != phrase_pinyin_.end()) {
-                    matched_length = cursor - position + 1;
-                    matched = &found->second;
-                }
-            }
-            if (matched != nullptr) {
-                output.insert(output.end(), matched->begin(), matched->end());
-                position += matched_length;
-                continue;
-            }
-            const auto found = character_pinyin_.find(chars[position].codepoint);
-            output.push_back(found == character_pinyin_.end() ? chars[position].text : found->second);
-            ++position;
-        }
-    }
+
 };
 
 fs::path find_file_containing(const fs::path & root, const std::string & needle) {
@@ -722,7 +589,7 @@ public:
     }
 
     std::vector<int32_t> encode(const std::string & raw_text, std::mt19937_64 & rng) const {
-        std::string text = replace_all(raw_text, "’", "'");
+        std::string text = text::replace_all(raw_text, "’", "'");
         const auto pieces = lexical_pieces(text);
         std::vector<std::string> g2p;
         for (size_t index = 0; index < pieces.size(); ++index) {
@@ -735,7 +602,7 @@ public:
                 const auto parsed = parse_word(piece, phonemize_single, rng);
                 g2p.insert(g2p.end(), parsed.begin(), parsed.end());
             } else {
-                const auto chars = split_utf8(piece);
+                const auto chars = text::split_codepoints(piece);
                 g2p.insert(g2p.end(), chars.begin(), chars.end());
             }
         }
@@ -820,7 +687,7 @@ private:
                 line.pop_back();
             }
             const auto first = static_cast<unsigned char>(line[0]);
-            if (!(first == '\'' || first >= 0x80U || is_ascii_alnum(static_cast<char>(first)))) {
+            if (!(first == '\'' || first >= 0x80U || text::is_ascii_alnum(static_cast<char>(first)))) {
                 continue;
             }
             std::istringstream ls(line);
@@ -836,7 +703,7 @@ private:
             pron.erase(
                 std::remove_if(pron.begin(), pron.end(), [](unsigned char c) { return c == ' ' || c == '\t'; }),
                 pron.end());
-            auto pron_chars = split_utf8(pron);
+            auto pron_chars = text::split_codepoints(pron);
             dict_[word].push_back(pron_chars);
             if (config_.grapheme_case == "mixed") {
                 const auto upper = ascii_upper(word);
@@ -854,7 +721,7 @@ private:
     static bool is_word_char(const std::string & c) {
         if (c.size() == 1) {
             const char ch = c[0];
-            return is_ascii_alnum(ch) || ch == '\'' || ch == '-';
+            return text::is_ascii_alnum(ch) || ch == '\'' || ch == '-';
         }
         static const std::unordered_set<std::string> utf8_punct = {
             "¡", "«", "»", "¿", "‘", "’", "‚", "“", "”", "„", "‹", "›", "‒", "–", "—",
@@ -863,7 +730,7 @@ private:
     }
 
     static bool is_word_piece(const std::string & piece) {
-        for (const auto & c : split_utf8(piece)) {
+        for (const auto & c : text::split_codepoints(piece)) {
             if (is_word_char(c) && c != "-") {
                 return true;
             }
@@ -872,7 +739,7 @@ private:
     }
 
     static bool is_single_character_word_piece(const std::string & piece) {
-        const auto chars = split_utf8(piece);
+        const auto chars = text::split_codepoints(piece);
         return chars.size() == 1 && is_word_char(chars.front()) && chars.front() != "'" && chars.front() != "-";
     }
 
@@ -891,7 +758,7 @@ private:
         std::string current;
         enum class Kind { None, Word, Other };
         Kind current_kind = Kind::None;
-        for (const auto & c : split_utf8(text)) {
+        for (const auto & c : text::split_codepoints(text)) {
             if (is_space_char(c)) {
                 if (!current.empty()) {
                     pieces.push_back(current);
@@ -920,7 +787,7 @@ private:
 
     std::vector<std::string> prepend_grapheme_prefix(const std::string & word) const {
         std::vector<std::string> out;
-        for (const auto & c : split_utf8(word)) {
+        for (const auto & c : text::split_codepoints(word)) {
             out.push_back(config_.grapheme_prefix + c);
         }
         return out;
@@ -937,10 +804,10 @@ private:
         bool phonemize_single_char,
         std::mt19937_64 & rng) const {
         handled = true;
-        const auto chars = split_utf8(word);
+        const auto chars = text::split_codepoints(word);
         bool has_alnum = false;
         for (const auto & c : chars) {
-            if (c.size() != 1 || is_ascii_alnum(c[0])) {
+            if (c.size() != 1 || text::is_ascii_alnum(c[0])) {
                 has_alnum = true;
                 break;
             }

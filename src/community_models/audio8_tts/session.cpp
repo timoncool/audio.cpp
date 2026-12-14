@@ -40,7 +40,6 @@ constexpr size_t kDefaultCodecWeightContextBytes = 512ull * 1024ull * 1024ull;
 constexpr int64_t kDefaultReferenceCacheSlots = 1;
 constexpr const char * kReferenceTextOption = "reference_text";
 constexpr const char * kMultiReferenceCondOption = "multi_reference_cond";
-constexpr const char * kStreamChunkFramesOption = "stream_chunk_frames";
 
 std::shared_ptr<const Audio8TtsAssets> require_assets(std::shared_ptr<const Audio8TtsAssets> assets) {
     if (assets == nullptr) {
@@ -375,6 +374,10 @@ Audio8TtsSession::Audio8TtsSession(
       contract_(require_contract(std::move(contract))),
       reference_cache_(resolve_reference_cache_slots(this->options())) {
     runtime::validate_spec_backed_session_options(this->options(), *contract_, kFamily, "Audio8 TTS");
+    if (const auto value = runtime::find_option(
+            options.options, {"audio8_tts.incremental_streaming", "incremental_streaming"})) {
+        incremental_streaming_ = runtime::parse_bool_option(*value, "audio8_tts.incremental_streaming");
+    }
     // Voice cloning reuses the TTS path; references only switch the prompt form
     // (processing_arktts.py:_prompt_segments).
     if ((task_.task != runtime::VoiceTaskKind::Tts &&
@@ -601,6 +604,9 @@ void Audio8TtsSession::start_stream(const runtime::TaskRequest & request) {
         throw std::runtime_error("Audio8 TTS start_stream requires a streaming session");
     }
     reset();
+    if (incremental_streaming_) {
+        stream_mem_saver_ = mem_saver_from_options(options());
+    }
     initialize_streaming_request(request);
     stream_started_ = true;
 }
@@ -609,6 +615,9 @@ std::optional<runtime::StreamEvent> Audio8TtsSession::next_stream_event() {
     if (!stream_started_) {
         throw std::runtime_error("Audio8 TTS streaming has not been started");
     }
+    if (incremental_streaming_) {
+        return next_incremental_event();
+    }
     if (stream_chunk_index_ >= stream_text_chunks_.size()) {
         return std::nullopt;
     }
@@ -616,10 +625,6 @@ std::optional<runtime::StreamEvent> Audio8TtsSession::next_stream_event() {
     auto chunk_audio = synthesize_stream_chunk(chunk_index);
     // omnivoice/session.cpp:559 — 0.3s crossfade (0.1 fade-out + 0.1 silence + 0.1 fade-in)
     append_cross_faded_chunk(stream_merged_audio_, chunk_audio, 0.3F);
-    if (stream_chunk_frames_ > 0) {
-        // The audio already went out through the sink piece by piece; an event here would send it twice.
-        return runtime::StreamEvent{};
-    }
     runtime::StreamEvent event;
     event.named_audio_outputs.push_back({
         "chunk_" + std::to_string(chunk_index),
@@ -629,8 +634,50 @@ std::optional<runtime::StreamEvent> Audio8TtsSession::next_stream_event() {
     return event;
 }
 
+std::optional<runtime::StreamEvent> Audio8TtsSession::next_incremental_event() {
+    try {
+        while (stream_chunk_index_ < stream_text_chunks_.size()) {
+            const bool first = !segment_started_;
+            if (first) {
+                stream_request_->text = stream_text_chunks_[stream_chunk_index_];
+                segment_started_ = true;
+                generator_->begin_segment(*stream_request_, stream_reference_codes_, stream_previous_turn_);
+            }
+            auto audio = generator_->next_audio();
+            if (!audio) {
+                finish_segment();
+                continue;
+            }
+            // Named events carry raw PCM. The first block contains the entire
+            // fade-in (or all samples of a short segment).
+            if (first) {
+                append_cross_faded_chunk(stream_merged_audio_, *audio);
+            } else {
+                runtime::append_audio_buffer(stream_merged_audio_, *audio);
+            }
+            runtime::StreamEvent event;
+            event.named_audio_outputs.push_back({
+                "chunk_" + std::to_string(stream_event_index_++), std::move(*audio), {},
+            });
+            return event;
+        }
+        return std::nullopt;
+    } catch (...) {
+        reset();
+        throw;
+    }
+}
+
+void Audio8TtsSession::finish_segment() {
+    if (++stream_chunk_index_ < stream_text_chunks_.size()) {
+        stream_previous_turn_ = Audio8TtsConversationTurn{stream_request_->text, generator_->segment_codes()};
+    }
+    generator_->reset_segment(stream_mem_saver_);
+    segment_started_ = false;
+}
+
 void Audio8TtsSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
-    stream_sink_ = std::move(sink);
+    (void)sink;
 }
 
 runtime::TaskResult Audio8TtsSession::finish_stream() {
@@ -647,6 +694,11 @@ runtime::TaskResult Audio8TtsSession::finish_stream() {
 }
 
 void Audio8TtsSession::reset() {
+    if (segment_started_) {
+        generator_->reset_segment(stream_mem_saver_);
+        segment_started_ = false;
+    }
+    stream_event_index_ = 0;
     stream_request_.reset();
     stream_text_chunks_.clear();
     stream_reference_codes_.clear();
@@ -654,7 +706,6 @@ void Audio8TtsSession::reset() {
     stream_language_.reset();
     stream_merged_audio_ = runtime::AudioBuffer{};
     stream_chunk_index_ = 0;
-    stream_chunk_frames_ = 0;
     stream_started_ = false;
     stream_has_reference_ = false;
 }
@@ -771,15 +822,6 @@ void Audio8TtsSession::initialize_streaming_request(const runtime::TaskRequest &
         : 0;
     stream_merged_audio_.samples.reserve(estimated + gap);
 
-    const auto chunk_frames = runtime::parse_i64_option(request.options, {kStreamChunkFramesOption}).value_or(0);
-    if (chunk_frames < 0) {
-        throw std::runtime_error("stream_chunk_frames must be >= 0");
-    }
-    if (chunk_frames > 0 && !stream_sink_) {
-        throw std::runtime_error("Audio8 TTS stream_chunk_frames requires a stream event sink");
-    }
-    stream_chunk_frames_ = chunk_frames;
-
     stream_request_ = std::move(arktts_request);
     stream_previous_turn_.reset();
     stream_chunk_index_ = 0;
@@ -798,27 +840,7 @@ runtime::AudioBuffer Audio8TtsSession::synthesize_stream_chunk(size_t chunk_inde
 
     // Chain previous_turn when multi-chunk, matching offline run() previous_turn logic
     // (session.cpp:516). This provides continuity without self-clone injection.
-    Audio8TtsGenerationResult generated;
-    if (stream_chunk_frames_ > 0) {
-        size_t piece_index = 0;
-        generated = generator_->generate_frames(
-            chunk_request,
-            stream_reference_codes_,
-            stream_previous_turn_,
-            mem_saver,
-            stream_chunk_frames_,
-            [&](runtime::AudioBuffer piece) {
-                runtime::StreamEvent event;
-                event.named_audio_outputs.push_back({
-                    "chunk_" + std::to_string(chunk_index) + "_" + std::to_string(piece_index++),
-                    std::move(piece),
-                    {},
-                });
-                stream_sink_(event);
-            });
-    } else {
-        generated = generator_->generate(chunk_request, stream_reference_codes_, stream_previous_turn_, mem_saver);
-    }
+    auto generated = generator_->generate(chunk_request, stream_reference_codes_, stream_previous_turn_, mem_saver);
     if (stream_text_chunks_.size() > 1) {
         stream_previous_turn_ = Audio8TtsConversationTurn{chunk_request.text, generated.codes};
     }

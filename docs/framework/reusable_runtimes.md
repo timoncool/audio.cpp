@@ -11,12 +11,15 @@ This guide complements the causal-decoder, DiT, MoE and vision guides.
 
 | Runtime | Key entry points | Matching boundary |
 |---|---|---|
+| [ModernBertEncoderRuntime](../../include/engine/framework/modules/text_encoders/modernbert_runtime.h) | `encode`, `release_graphs` | ModernBERT token IDs and padding mask → token-major hidden states; alternating full/local bidirectional attention |
 | [T5EncoderRuntime](../../include/engine/framework/modules/text_encoders/t5_encoder_runtime.h) | `encode`, `encode_batch`, `release_graphs`, `release_weights` | T5 Base or T5Gemma text encoder, optional output projection |
 | [Qwen3AudioEncoderRuntime](../../include/engine/framework/modules/speech_encoders/qwen3_audio_encoder_runtime.h) | `encode(Qwen3AudioFeatures)` | Qwen3 audio tower/projector, not arbitrary mel encoders |
 | [RopeTransformerEncoderRuntime](../../include/engine/framework/modules/speech_encoders/rope_transformer_encoder_runtime.h) | `prepare`, `input`, `attention_mask`, `output`, `run`, `release_workspace` | RoPE encoder math with optional model-owned graph head |
 | [ClapAudioConditionerRuntime](../../include/engine/framework/conditioners/clap_audio_conditioner_runtime.h) | `encode_audio`, `release_runtime_graphs` | Configured CLAP audio embedding path |
 | [VocosVocoder](../../include/engine/framework/modules/vocoders/vocos_vocoder.h) | `decode`, `cached_graph_count` | Compatible mel → spectral head → ISTFT waveform |
 | [MimiLatentDecoderRuntime](../../include/engine/framework/codecs/mimi_codec_runtime.h) | `decode`, `decode_streaming`, `reset_streaming`, `clear_runtime_cache` | Continuous denormalized frame-major latents → mono audio |
+| [WavVaeRuntime](../../include/engine/framework/codecs/wav_vae_runtime.h) | `encode_moments`, `decode`, `release_runtime_graphs` | Mono waveform VAE with SnakeBeta blocks, averaging encoder shortcuts and duplicating decoder shortcuts |
+| [SemanticDacVaeRuntime](../../include/engine/framework/codecs/semantic_dac_vae_runtime.h) | `encode`, `decode`, `set_encode_chunking`, `set_decode_chunking`, `release_runtime_graphs` | Semantic DACVAE waveform ↔ continuous frame-major posterior-mean latents |
 
 A common purpose does not imply compatible codebooks, padding or stream state.
 
@@ -48,11 +51,41 @@ tensor bindings become invalid on shape change, release or destruction. Prepare,
 write all inputs (including model-added head inputs), run, then consume outputs
 before another mutation.
 
+ModernBERT retains shared ownership of its supplied weight storage and one exact-shape
+`PreparedGraph`. Sequence-length changes replace the graph; same-length calls reuse
+it and rewrite token IDs, padding masks, attention masks and positions. Masked output
+rows are zero. `release_graphs()` releases workspace while retaining weights.
+The execution context must outlive the runtime. Tokenization, normalization and
+checkpoint configuration parsing stay with the caller. To preserve a fused pipeline,
+use `ModernBertEncoderModule` directly inside the caller's session-owned graph with
+the same weight bindings.
+
 Vocos owns weights and one graph/ISTFT workspace but borrows the backend. Mimi's
 latent decoder owns its runtime state and keeps a shared weight store alive.
 Serialize calls. Its offline calls do not modify streaming state; reset streaming
 before changing stream block size. Releasing a graph is not the same as resetting
 all model generation state.
+
+WavVAE owns its weights and one graph per encoder/decoder phase, rebuilding only
+when that phase's input length changes. `release_inactive_buffers` releases the
+opposite phase's device buffers while retaining graph metadata; subsequent calls
+reallocate and rewrite inputs. `release_runtime_graphs()` discards both graphs
+but retains weights. The execution context must outlive the runtime. Encoding
+returns channel-major mean/log-variance moments; decoding accepts channel-major
+latents and applies the configured scale. Waveform lengths must be divisible by
+the product of the configured strides. Checkpoint-specific parsing stays with
+the caller.
+
+Semantic DACVAE owns weights and one `PreparedGraph` per encode/decode phase.
+Each graph is reused at its current input length and replaced on shape changes;
+`release_runtime_graphs()` discards both graphs and retains weights. Calls must
+be serialized, and the execution context must outlive the runtime. Encoding
+accepts mono audio at the configured sample rate and reflect-pads an incomplete
+1920-sample hop. Latents contain `codebook_dim` continuous values per frame;
+decoding accepts these means, not integer codebook IDs. Optional chunking uses
+context windows; callback chunks honor the requested sample limit before
+publication. Channel mixdown, resampling and reference loudness policy remain
+with the caller.
 
 ## Data and mathematical contracts
 

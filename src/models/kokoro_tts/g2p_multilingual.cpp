@@ -1,12 +1,12 @@
 #include "engine/models/kokoro_tts/g2p_multilingual.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/text/espeak_phonemizer.h"
 #include "engine/framework/io/json.h"
+#include "engine/framework/text/mandarin_pinyin_reader.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <codecvt>
 #include <cstdlib>
-#include <locale>
 #include <map>
 #include <mutex>
 #include <regex>
@@ -25,8 +25,6 @@ namespace engine::models::kokoro_tts {
 namespace {
 using engine::io::json::Value;
 using U = std::u32string;
-U decode(const std::string & s) { return std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t>{}.from_bytes(s); }
-std::string encode(const U & s) { return std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t>{}.to_bytes(s); }
 void replace(std::string & s, const std::string & from, const std::string & to) {
     size_t p = 0;
     while ((p = s.find(from, p)) != std::string::npos) { s.replace(p, from.size(), to); p += to.size(); }
@@ -107,7 +105,8 @@ std::string espeak_raw(const std::string & text, const std::string & language, c
     replace(source, u8"«", u8"“");
     replace(source, u8"»", u8"”");
     // Preserve punctuation ourselves: TextToPhonemes consumes clause punctuation.
-    const U punctuation = U";:,.!?¡¿—…\"«»“”()";
+    static const std::set<std::string> punctuation{
+        ";", ":", ",", ".", "!", "?", "¡", "¿", "—", "…", "\"", "«", "»", "“", "”", "(", ")"};
     std::string out, chunk;
     auto flush = [&] {
         if (chunk.empty()) return;
@@ -116,13 +115,13 @@ std::string espeak_raw(const std::string & text, const std::string & language, c
         out += ps;
         chunk.clear();
     };
-    for (char32_t c : decode(source)) {
-        if (punctuation.find(c) != U::npos) {
+    for (const auto & character : engine::text::split_codepoints(source)) {
+        if (punctuation.count(character)) {
             const bool spaced = !chunk.empty() && chunk.back() == ' ';
             flush(); if (spaced && !out.empty() && out.back() != ' ') out += ' ';
-            out += encode(U(1, c));
+            out += character;
         }
-        else chunk += encode(U(1, c));
+        else chunk += character;
     }
     flush();
     return std::regex_replace(out, std::regex("\\([a-z-]+\\)"), "");
@@ -215,29 +214,29 @@ std::vector<std::string> split(const std::string & s, char delim) {
     while (std::getline(in, item, delim)) out.push_back(item);
     return out;
 }
-std::string cjk_number(uint64_t n, bool ja) {
+U cjk_number(uint64_t n, bool ja) {
     const U digits = ja ? U"零一二三四五六七八九" : U"零一二三四五六七八九";
-    if (n < 10) return encode(U(1, digits[n]));
+    if (n < 10) return U(1, digits[n]);
     const std::vector<std::pair<uint64_t, U>> units = {
         {100000000, ja ? U"億" : U"亿"}, {10000, U"万"}, {1000, U"千"}, {100, U"百"}, {10, U"十"}};
     for (const auto & [unit, name] : units) if (n >= unit) {
         auto head = n / unit; auto rest = n % unit;
-        auto out = ((head == 1 && (ja ? unit < 10000 : unit == 10)) ? "" : cjk_number(head, ja)) + encode(name);
+        auto out = ((head == 1 && (ja ? unit < 10000 : unit == 10)) ? U{} : cjk_number(head, ja)) + name;
         if (rest) {
-            if (!ja && unit >= 100 && rest < unit / 10) out += u8"零";
+            if (!ja && unit >= 100 && rest < unit / 10) out += U'零';
             out += cjk_number(rest, ja);
         }
         return out;
     }
-    return "";
+    return {};
 }
 std::string normalize_numbers(const std::string & text, bool ja) {
-    std::string out;
-    const auto s = decode(text);
+    U out;
+    const auto s = engine::text::utf8_to_utf32(text);
     for (size_t i = 0; i < s.size();) {
         char32_t c = s[i];
         if (c >= 0xff01 && c <= 0xff5e) c -= 0xfee0;
-        if (c < U'0' || c > U'9') { out += encode(U(1, c)); ++i; continue; }
+        if (c < U'0' || c > U'9') { out.push_back(c); ++i; continue; }
         std::string number;
         while (i < s.size()) {
             c = s[i]; if (c >= 0xff10 && c <= 0xff19) c -= 0xfee0;
@@ -247,7 +246,7 @@ std::string normalize_numbers(const std::string & text, bool ja) {
         if (number.size() > 12) throw std::runtime_error("Kokoro CJK number exceeds 12 digits; spell it out");
         out += cjk_number(std::stoull(number), ja);
     }
-    return out;
+    return engine::text::utf32_to_utf8(out);
 }
 }
 
@@ -273,7 +272,7 @@ struct MultilingualG2P::Impl {
                     "re-export the model with --embed-multilingual-resources to use Japanese voices");
             }
             auto value = engine::io::json::parse_file(g2p_path);
-            for (const auto & [k, v] : value.require("kana").as_object()) kana.emplace(decode(k), decode(v.as_string()));
+            for (const auto & [k, v] : value.require("kana").as_object()) kana.emplace(engine::text::utf8_to_utf32(k), engine::text::utf8_to_utf32(v.as_string()));
             for (const auto & v : value.require("words").as_array()) ja_words.insert(v.as_string());
         });
     }
@@ -314,7 +313,7 @@ struct MultilingualG2P::Impl {
             auto pron = reading_field(9); if (pron.empty()) pron = reading_field(17);
             if (pron.empty()) pron = surface;
             if (pron == "*") continue; // UniDic's no-pronunciation marker, as in Misaki.
-            U reading = decode(pron);
+            U reading = engine::text::utf8_to_utf32(pron);
             for (auto & c : reading) if (c >= 0x30a1 && c <= 0x30f6) c -= 0x60;
             int type = node->char_type;
             words.push_back({surface, std::move(reading), type == 7 || node->stat == 0 ? 6 : type});
@@ -336,7 +335,7 @@ struct MultilingualG2P::Impl {
         U output;
         for (const auto & w : words) {
             U phonemes;
-            auto surface = decode(w.surface);
+            auto surface = engine::text::utf8_to_utf32(w.surface);
             bool ascii = std::all_of(surface.begin(), surface.end(), [](char32_t c) { return c < 128; });
             if (ascii) phonemes = surface;
             else if (w.type != 6 && w.type != 3) continue;
@@ -358,7 +357,7 @@ struct MultilingualG2P::Impl {
                 if (U(U"ゃゅょぁぃぅぇぉ").find(c) != U::npos) continue;
                 auto ps = mapping(key);
                 if (ps.empty() && c != U' ' && c != 0x3099 && c != 0x309a)
-                    throw std::runtime_error("Japanese pronunciation missing for: " + encode(key));
+                    throw std::runtime_error("Japanese pronunciation missing for: " + engine::text::utf32_to_utf8(key));
                 phonemes += ps;
             }
             if (phonemes.empty()) continue;
@@ -367,7 +366,7 @@ struct MultilingualG2P::Impl {
             output += phonemes;
             if (!(phonemes.size() == 1 && U(U"([“").find(phonemes[0]) != U::npos)) output += U' ';
         }
-        auto out = spaces(encode(output));
+        auto out = spaces(engine::text::utf32_to_utf8(output));
         replace(out, "(", u8"«"); replace(out, ")", u8"»");
         return out;
     }
@@ -387,14 +386,14 @@ struct MultilingualG2P::Impl {
         const auto & phrases = zh.require("phrases").as_object();
         const auto & ipa = zh.require("ipa").as_object();
         const double log_total = std::log(static_cast<double>(zh.require("total").as_i64()));
-        U text32 = decode(normalize_numbers(text, false));
+        U text32 = engine::text::utf8_to_utf32(normalize_numbers(text, false));
         std::string out;
         for (size_t start = 0; start < text32.size();) {
             if (!han(text32[start])) {
                 const U punct = U"、，。．！：；？《》「」（）";
                 const U mapped = U",,..!:;?“”“”()";
                 auto p = punct.find(text32[start]);
-                out += encode(U(1, p == U::npos ? text32[start] : mapped[p]));
+                out += engine::text::utf32_to_utf8(U(1, p == U::npos ? text32[start] : mapped[p]));
                 if (p != U::npos || U(U",.!?:;").find(text32[start]) != U::npos) out += ' ';
                 ++start; continue;
             }
@@ -406,7 +405,7 @@ struct MultilingualG2P::Impl {
             for (size_t i = span.size(); i-- > 0;) {
                 score[i] = -1e300; next[i] = i + 1;
                 for (size_t j = i + 1; j <= span.size() && j - i <= 32; ++j) {
-                    auto found = frequencies.find(encode(span.substr(i, j - i)));
+                    auto found = frequencies.find(engine::text::utf32_to_utf8(span.substr(i, j - i)));
                     if (j != i + 1 && found == frequencies.end()) continue;
                     double frequency = found == frequencies.end() ? 1 : static_cast<double>(found->second.as_i64());
                     double candidate = std::log(frequency) - log_total + score[j];
@@ -417,7 +416,7 @@ struct MultilingualG2P::Impl {
             std::vector<U> words;
             auto flush_singletons = [&](const U & buffer) {
                 if (buffer.empty()) return;
-                if (buffer.size() == 1 || frequencies.count(encode(buffer))) {
+                if (buffer.size() == 1 || frequencies.count(engine::text::utf32_to_utf8(buffer))) {
                     for (char32_t c : buffer) words.push_back(U(1, c));
                     return;
                 }
@@ -432,10 +431,10 @@ struct MultilingualG2P::Impl {
                 const auto & transition = *zh.find("transition");
                 for (int y = 0; y < 4; ++y)
                     probs[0][y] = probability(*zh.find("start"), states.substr(y, 1)) +
-                        probability(*emission.find(states.substr(y, 1)), encode(buffer.substr(0, 1)));
+                        probability(*emission.find(states.substr(y, 1)), engine::text::utf32_to_utf8(buffer.substr(0, 1)));
                 for (size_t t = 1; t < buffer.size(); ++t) for (int y = 0; y < 4; ++y) {
                     const auto state = states.substr(y, 1);
-                    const auto emit = probability(*emission.find(state), encode(buffer.substr(t, 1)));
+                    const auto emit = probability(*emission.find(state), engine::text::utf32_to_utf8(buffer.substr(t, 1)));
                     double best = -1e300; char best_char = 0; int best_index = 0;
                     for (char prev : previous[y]) {
                         int k = static_cast<int>(states.find(prev));
@@ -467,15 +466,8 @@ struct MultilingualG2P::Impl {
             flush_singletons(buffer);
             for (size_t i = 0; i < words.size(); ++i) {
                 const U & word = words[i];
-                const auto phrase = phrases.find(encode(word));
-                for (size_t k = 0; k < word.size(); ++k) {
-                    std::string syllable;
-                    if (phrase != phrases.end()) syllable = phrase->second.as_array().at(k).as_string();
-                    else {
-                        auto ch = characters.find(encode(U(1, word[k])));
-                        if (ch == characters.end()) throw std::runtime_error("Missing Chinese pronunciation: " + encode(U(1, word[k])));
-                        syllable = ch->second.as_string();
-                    }
+                for (const auto & syllable : engine::text::MandarinPinyinReader::read_word(
+                         phrases, characters, engine::text::utf32_to_utf8(word))) {
                     auto found = ipa.find(syllable);
                     if (found == ipa.end()) throw std::runtime_error("Missing Chinese pinyin mapping: " + syllable);
                     out += found->second.as_string();
