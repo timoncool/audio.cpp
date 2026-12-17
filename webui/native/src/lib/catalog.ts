@@ -85,6 +85,7 @@ const exposeAllGgufPackageFamilies = new Set([
   'cohere_asr', 'cohere_asr2',
   'moss_transcribe_diarize',
   'confucius4_r2t2',
+  'fish_realtime',
   'audiosr',
   'controlfoley',
   'breeze_tts',
@@ -190,6 +191,7 @@ function exposedPackageRank(entry: PackageEntry, selectedId?: string): number {
 }
 
 function packageLabel(entry: PackageEntry): string {
+  if (entry.family === 'fish_realtime') return entry.display_name || entry.id;
   if (entry.family === 'zonos3' || entry.family === 'cohere_asr2') return entry.display_name || entry.id;
   if (entry.family === 'pocket_tts_small') {
     return (entry.display_name || entry.id).replace('PocketTTS Small English ', '').replace(' GGUF', '');
@@ -271,7 +273,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
   if (['maya1', 'gigaam_asr', 'samsone', 'sam_audio', 'tone_color_vc', 'moss_ttsd', 'moss_voicegen',
     'mossformer2', 'mulacover', 'moss_soundeffect', 'm5_tts',
     'ditto', 'talkinghead', 'kale_tts',
-    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'smart_turn'].includes(entry.family)) {
+    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'dialogue_sidon2', 'smart_turn'].includes(entry.family)) {
     const stem = (entry.download_id || '').replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '');
     return packages.filter((candidate) => candidate.family === entry.family && candidate.format === 'gguf' &&
       candidate.id.replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '') === stem)

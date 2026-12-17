@@ -1,4 +1,5 @@
 #include "engine/models/qwen3_forced_aligner/processor.h"
+#include "engine/framework/text/language.h"
 #include "engine/framework/text/codepoints.h"
 #include "engine/models/qwen3_forced_aligner/nagisa_segmenter.h"
 #include "engine/framework/debug/trace.h"
@@ -10,52 +11,10 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-
-#include <utf8proc.h>
+#include <utility>
 
 namespace engine::models::qwen3_forced_aligner {
 namespace {
-
-struct Utf8Char {
-    uint32_t codepoint = 0;
-    std::string text;
-};
-
-std::vector<Utf8Char> utf8_chars(const std::string & text) {
-    std::vector<Utf8Char> out;
-    for (size_t i = 0; i < text.size();) {
-        const unsigned char ch = static_cast<unsigned char>(text[i]);
-        uint32_t codepoint = 0;
-        size_t len = 1;
-        if ((ch & 0x80U) == 0) {
-            codepoint = ch;
-        } else if ((ch & 0xE0U) == 0xC0U) {
-            len = 2;
-            codepoint = ch & 0x1FU;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-            len = 3;
-            codepoint = ch & 0x0FU;
-        } else if ((ch & 0xF8U) == 0xF0U) {
-            len = 4;
-            codepoint = ch & 0x07U;
-        } else {
-            throw std::runtime_error("Qwen3 forced aligner encountered invalid UTF-8");
-        }
-        if (i + len > text.size()) {
-            throw std::runtime_error("Qwen3 forced aligner encountered truncated UTF-8");
-        }
-        for (size_t j = 1; j < len; ++j) {
-            const unsigned char tail = static_cast<unsigned char>(text[i + j]);
-            if ((tail & 0xC0U) != 0x80U) {
-                throw std::runtime_error("Qwen3 forced aligner encountered invalid UTF-8 continuation byte");
-            }
-            codepoint = (codepoint << 6U) | (tail & 0x3FU);
-        }
-        out.push_back({codepoint, text.substr(i, len)});
-        i += len;
-    }
-    return out;
-}
 
 bool is_cjk(uint32_t codepoint) {
     return text::cjk_unified_ideographs_block.contains(codepoint) ||
@@ -77,88 +36,31 @@ bool is_kept_non_ascii_letter_or_number(uint32_t codepoint) {
 }
 
 bool is_kept_char(uint32_t codepoint) {
-    return codepoint == '\'' || text::is_ascii_alnum(codepoint) || is_cjk(codepoint) ||
+    return codepoint == '\'' || text::is_ascii_alnum(codepoint) ||
         is_kept_non_ascii_letter_or_number(codepoint);
 }
 
-std::string clean_token(const std::string & token) {
-    std::string out;
-    for (const auto & ch : utf8_chars(token)) {
-        if (is_kept_char(ch.codepoint)) {
-            out += ch.text;
-        }
-    }
-    return out;
-}
-
-std::vector<std::string> split_segment_with_chinese(const std::string & segment) {
-    std::vector<std::string> out;
-    std::string buffer;
-    for (const auto & ch : utf8_chars(segment)) {
-        if (is_cjk(ch.codepoint)) {
-            if (!buffer.empty()) {
-                out.push_back(buffer);
-                buffer.clear();
-            }
-            out.push_back(ch.text);
-        } else {
-            buffer += ch.text;
-        }
-    }
-    if (!buffer.empty()) {
-        out.push_back(buffer);
-    }
-    return out;
-}
-
-std::vector<std::string> tokenize_space_language(const std::string & text) {
+std::vector<std::string> split_words(const std::string & input, bool split_punctuation) {
     std::vector<std::string> words;
-    std::string segment;
-    auto flush = [&]() {
-        if (segment.empty()) {
-            return;
+    std::string word;
+    const auto flush = [&] {
+        if (!word.empty()) {
+            words.push_back(std::move(word));
+            word.clear();
         }
-        const auto cleaned = clean_token(segment);
-        if (!cleaned.empty()) {
-            auto split = split_segment_with_chinese(cleaned);
-            words.insert(words.end(), split.begin(), split.end());
-        }
-        segment.clear();
     };
-    for (const auto & ch : utf8_chars(text)) {
-        if (ch.codepoint == ' ' || ch.codepoint == '\t' || ch.codepoint == '\n' || ch.codepoint == '\r') {
+    for (const auto & ch : text::codepoint_spans(input)) {
+        const auto cp = ch.codepoint;
+        if (is_cjk(cp)) {
             flush();
-        } else {
-            segment += ch.text;
+            words.emplace_back(ch.text);
+        } else if (is_kept_char(cp)) {
+            word += ch.text;
+        } else if (split_punctuation || cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') {
+            flush();
         }
     }
     flush();
-    return words;
-}
-
-std::vector<std::string> tokenize_chinese_mixed(const std::string & text) {
-    std::vector<std::string> words;
-    std::string latin;
-    auto flush_latin = [&]() {
-        if (!latin.empty()) {
-            const auto cleaned = clean_token(latin);
-            if (!cleaned.empty()) {
-                words.push_back(cleaned);
-            }
-            latin.clear();
-        }
-    };
-    for (const auto & ch : utf8_chars(text)) {
-        if (is_cjk(ch.codepoint)) {
-            flush_latin();
-            words.push_back(ch.text);
-        } else if (is_kept_char(ch.codepoint)) {
-            latin += ch.text;
-        } else {
-            flush_latin();
-        }
-    }
-    flush_latin();
     return words;
 }
 
@@ -168,10 +70,7 @@ std::vector<std::string> tokenize_alignable_words(
     const std::string & text,
     const std::string & language) {
     const auto normalized_language = engine::io::lowercase_ascii(language);
-    if (normalized_language == "chinese" || normalized_language == "cantonese") {
-        return tokenize_chinese_mixed(text);
-    }
-    return tokenize_space_language(text);
+    return split_words(text, normalized_language == "chinese" || normalized_language == "cantonese");
 }
 
 bool has_alignable_words(
@@ -286,20 +185,19 @@ std::vector<std::string> Qwen3ForcedAlignProcessor::tokenize_words(
     // those also retain Japanese punctuation and omit Hangul jamo.
     const auto append_word = [&](const std::string & word) {
         std::string cleaned;
-        for (const auto & ch : utf8_chars(word)) {
-            const auto category = utf8proc_category(static_cast<int32_t>(ch.codepoint));
-            if (ch.codepoint == '\'' ||
-                (category >= UTF8PROC_CATEGORY_LU && category <= UTF8PROC_CATEGORY_LO) ||
-                (category >= UTF8PROC_CATEGORY_ND && category <= UTF8PROC_CATEGORY_NO)) {
+        for (const auto & ch : text::codepoint_spans(word)) {
+            if (ch.codepoint == '\'' || text::is_unicode_letter(ch.codepoint) || text::is_unicode_number(ch.codepoint)) {
                 cleaned += ch.text;
             }
         }
         if (!cleaned.empty()) words.push_back(std::move(cleaned));
     };
-    const auto normalized_language = engine::io::lowercase_ascii(language);
-    if (((normalized_language == "ja" || normalized_language == "japanese") &&
+    static const auto segmenters = text::LanguageMap::exact({
+        {"ja", "ja", {"japanese"}}, {"ko", "ko", {"korean"}}});
+    const auto normalized_language = segmenters.find(engine::io::lowercase_ascii(language));
+    if ((normalized_language == "ja" &&
          (!assets_.resources.has_file("nagisa_config") || !assets_.resources.has_tensor_source("nagisa_weights"))) ||
-        ((normalized_language == "ko" || normalized_language == "korean") &&
+        (normalized_language == "ko" &&
          !assets_.resources.has_file("korean_dictionary"))) {
         debug::log_message(debug::LogLevel::Warning, "qwen3_forced_aligner",
             "Tokenizer assets for " + language + " are missing; using legacy word segmentation with reduced timestamp accuracy. "
@@ -307,14 +205,14 @@ std::vector<std::string> Qwen3ForcedAlignProcessor::tokenize_words(
             "or repack your GGUF with the tokenizer assets as described in docs/models/qwen3_forced_aligner.md");
         return tokenize_alignable_words(text, language);
     }
-    if (normalized_language == "ja" || normalized_language == "japanese") {
+    if (normalized_language == "ja") {
         if (!japanese_segmenter_) {
             japanese_segmenter_ = std::make_unique<NagisaSegmenter>(assets_.resources);
         }
         for (const auto & word : japanese_segmenter_->segment(text)) {
             append_word(word);
         }
-    } else if (normalized_language == "ko" || normalized_language == "korean") {
+    } else if (normalized_language == "ko") {
         if (!korean_dictionary_) {
             std::ifstream file(assets_.resources.require_file("korean_dictionary"));
             if (!file) throw std::runtime_error("Cannot open Korean alignment dictionary");
@@ -333,19 +231,19 @@ std::vector<std::string> Qwen3ForcedAlignProcessor::tokenize_words(
         std::string token;
         auto flush = [&] {
             if (token.empty()) return;
-            const auto chars = utf8_chars(token);
+            const auto chars = text::codepoint_spans(token);
             size_t split = token.size();
             std::string prefix = token;
             for (size_t length = chars.size(); length >= 2; --length) {
                 if (korean_dictionary_->count(prefix)) { split = prefix.size(); break; }
-                prefix.resize(prefix.size() - chars[length - 1].text.size());
+                prefix.resize(chars[length - 1].start);
             }
             for (const auto & part : {token.substr(0, split), token.substr(split)}) {
                 append_word(part);
             }
             token.clear();
         };
-        for (const auto & ch : utf8_chars(text)) {
+        for (const auto & ch : text::codepoint_spans(text)) {
             const auto cp = ch.codepoint;
             if (text::is_extended_whitespace(cp)) flush();
             else token += ch.text;

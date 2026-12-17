@@ -896,9 +896,7 @@ public:
         fast_constants_.reset();
         slow_step_constants_.reset();
         weights_.reset();
-        if (backend_ != nullptr) {
-            ggml_backend_free(backend_);
-        }
+        core::free_backend(backend_);
     }
 
     FishDualARWeightsRuntime(const FishDualARWeightsRuntime &) = delete;
@@ -1830,7 +1828,7 @@ private:
                 ggml_backend_tensor_set_async(runtime_->backend(), input_, input.data(), 0, input.size() * sizeof(float));
                 profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                 timing_start = Clock::now();
-                const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+                const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), graph_, "fish_audio.ar.fast");
                 profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                 if (status != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("Fish Audio fast AR graph compute failed");
@@ -1924,7 +1922,7 @@ private:
             // Graph, top-k and the result copy queued on one stream; one wait.
             timing_start = Clock::now();
             void * stream = core::backend_cuda_stream(runtime_->backend());
-            const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+            const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), graph_, "fish_audio.ar.fast");
             if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Fish Audio fast AR graph compute failed");
             }
@@ -2323,7 +2321,7 @@ private:
             ggml_backend_tensor_set_async(runtime_->backend(), input_, inputs.data(), 0, inputs.size() * sizeof(float));
             profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             timing_start = Clock::now();
-            const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+            const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), graph_, "fish_audio.ar.batch_fast");
             profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Fish Audio batched fast AR graph compute failed");
@@ -2348,7 +2346,7 @@ private:
             profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             // Graph, top-k and the result copy queued on one stream; one wait.
             timing_start = Clock::now();
-            const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+            const ggml_status status = core::compute_backend_graph_async(runtime_->backend(), graph_, "fish_audio.ar.batch_fast");
             if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Fish Audio batched fast AR graph compute failed");
             }

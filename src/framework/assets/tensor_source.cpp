@@ -136,6 +136,7 @@ bool raw_dtype_matches_ggml_type(std::string_view dtype, ggml_type type) {
            (normalized == "q6_k" && type == GGML_TYPE_Q6_K) ||
            (normalized == "q8_0" && type == GGML_TYPE_Q8_0) ||
            (normalized == "tq2_1" && type == GGML_TYPE_TQ2_1) ||
+           (normalized == "fp8_e4m3" && type == GGML_TYPE_FP8_E4M3) ||
            (normalized == "nvfp4" && type == GGML_TYPE_NVFP4) ||
            (normalized == "iq2_xxs" && type == GGML_TYPE_IQ2_XXS) ||
            (normalized == "iq2_xs" && type == GGML_TYPE_IQ2_XS) ||
@@ -162,6 +163,7 @@ ggml_type parse_ggml_type_for_tensor_dtype(std::string_view dtype) {
     if (normalized == "q5_1") return GGML_TYPE_Q5_1;
     if (normalized == "q8_0") return GGML_TYPE_Q8_0;
     if (normalized == "tq2_1") return GGML_TYPE_TQ2_1;
+    if (normalized == "fp8_e4m3") return GGML_TYPE_FP8_E4M3;
     if (normalized == "q2_k") return GGML_TYPE_Q2_K;
     if (normalized == "q3_k") return GGML_TYPE_Q3_K;
     if (normalized == "q4_k") return GGML_TYPE_Q4_K;
@@ -1568,6 +1570,9 @@ TensorStorageType parse_tensor_storage_type(std::string_view value) {
     if (normalized == "tq2_1") {
         return TensorStorageType::TQ2_1;
     }
+    if (normalized == "fp8_e4m3") {
+        return TensorStorageType::FP8_E4M3;
+    }
     if (normalized == "nvfp4") {
         return TensorStorageType::NVFP4;
     }
@@ -1629,6 +1634,8 @@ ggml_type ggml_type_for_tensor_storage(TensorStorageType storage_type) {
             return GGML_TYPE_Q8_0;
         case TensorStorageType::TQ2_1:
             return GGML_TYPE_TQ2_1;
+        case TensorStorageType::FP8_E4M3:
+            return GGML_TYPE_FP8_E4M3;
         case TensorStorageType::NVFP4:
             return GGML_TYPE_NVFP4;
         case TensorStorageType::IQ2_XXS:
@@ -1695,6 +1702,9 @@ TensorStorageType tensor_storage_type_for_dtype(std::string_view dtype) {
     }
     if (normalized == "tq2_1") {
         return TensorStorageType::TQ2_1;
+    }
+    if (normalized == "fp8_e4m3") {
+        return TensorStorageType::FP8_E4M3;
     }
     if (normalized == "nvfp4") {
         return TensorStorageType::NVFP4;
@@ -2254,6 +2264,7 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
         std::string physical_name;
         ggml_type type = GGML_TYPE_F32;
         TensorStorageType storage_type = TensorStorageType::Native;
+        std::vector<int64_t> source_shape;  // differs from metadata.shape for a squeezed pointwise kernel
     };
     std::vector<OutputTensor> outputs;
     outputs.reserve(convertible_metadata.size());
@@ -2405,9 +2416,14 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
                 // Keep the default policy and ordinary 3-D kernels unchanged.
                 const bool is_expert_bank = item.shape.size() == 3 && name_is_weight &&
                     normalized_name.find(".mlp.experts.") != std::string::npos;
+                // ...and pointwise conv kernels [out, in, 1], stored squeezed as [out, in] (rows of `in`); the model
+                // must accept the 2-D form (a linear over channels).
+                const bool is_pointwise_kernel = item.shape.size() == 3 && name_is_weight && item.shape[2] == 1 &&
+                    !is_expert_bank;
+                const int64_t row = is_pointwise_kernel ? item.shape[1] : item.shape.back();
                 const bool can_quantize_override =
-                    source_is_float && (item.shape.size() == 2 || is_expert_bank) &&
-                    item.shape.back() % ggml_blck_size(override_type) == 0;
+                    source_is_float && (item.shape.size() == 2 || is_expert_bank || is_pointwise_kernel) &&
+                    row % ggml_blck_size(override_type) == 0;
                 if (!can_quantize_override) {
                     throw std::runtime_error("GGUF tensor type override cannot quantize tensor: " + item.name);
                 }
@@ -2437,9 +2453,14 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
             // GGML requires at least one physical dimension. Preserve a safetensors
             // rank-0 scalar as a one-element tensor and record rank 0 in the exact
             // audio.cpp shape metadata below.
-            core::TensorShape shape = item.shape.empty()
+            auto output_metadata = item;
+            if (use_override && ggml_is_quantized(override_type) && item.shape.size() == 3 && item.shape[2] == 1 &&
+                normalized_name.find(".mlp.experts.") == std::string::npos) {
+                output_metadata.shape = {item.shape[0], item.shape[1]};
+            }
+            core::TensorShape shape = output_metadata.shape.empty()
                 ? shape_from_dims({1})
-                : shape_from_dims(item.shape);
+                : shape_from_dims(output_metadata.shape);
             const auto dims = core::to_ggml_dims(shape);
             ggml_tensor * tensor = ggml_new_tensor(
                 tensor_context,
@@ -2451,7 +2472,7 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
             }
             ggml_set_name(tensor, physical_name.c_str());
             gguf_add_tensor(gguf, tensor);
-            outputs.push_back({item, std::move(physical_name), output_type, output_storage});
+            outputs.push_back({output_metadata, std::move(physical_name), output_type, output_storage, item.shape});
             logical_names.push_back(item.name);
         }
 
@@ -2466,7 +2487,8 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
         std::vector<int32_t> exact_ranks;
         std::vector<int64_t> exact_shapes;
         exact_ranks.reserve(convertible_metadata.size());
-        for (const auto & item : convertible_metadata) {
+        for (const auto & output : outputs) {
+            const auto & item = output.metadata;
             exact_ranks.push_back(static_cast<int32_t>(item.shape.size()));
             exact_shapes.insert(exact_shapes.end(), item.shape.begin(), item.shape.end());
         }
@@ -2501,10 +2523,12 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
                            adapted_tensors.count(item.metadata.name) == 0) {
                     raw = source->require_tensor_data(item.metadata.name);
                 } else {
-                    const auto tensor = source->require_tensor(
-                        item.metadata.name,
-                        item.storage_type,
-                        item.metadata.shape);
+                    // a squeezed pointwise kernel: source [out, in, 1] -> stored [out, in]
+                    const auto & from = item.source_shape;
+                    const auto tensor = from == item.metadata.shape
+                        ? source->require_tensor(item.metadata.name, item.storage_type, item.metadata.shape)
+                        : source->require_tensor_as_shape(
+                              item.metadata.name, item.storage_type, {from[0], from[1], from[2]}, {from[0], from[1]});
                     raw.metadata = item.metadata;
                     raw.bytes = tensor.bytes;
                 }

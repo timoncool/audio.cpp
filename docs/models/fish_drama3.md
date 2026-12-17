@@ -240,6 +240,8 @@ checkpoint or session setting, or leaves the optional value unset as described.
 | `previous_takes` | `string` | Model/session default | Continuation/edit history as a JSON array of {text, vq_codes or audio_path}; a string generates that earlier take first. |
 | `previous_takes_file` | `string` | Model/session default | JSON history file containing a take object or an ordered array of earlier takes. Avoids the Windows command-line length limit for VQ grids. |
 | `max_tokens` | `int` | `1024` | Maximum generated acoustic frames per text chunk (about 21.5 frames/second). Declared range: minimum 1. |
+| `duration_sec` | `float` | unset | Exact target output duration in seconds (offline only). The full take is generated to EOS, then pitch-preservingly time-compressed if longer than the target or padded with silence if shorter. Speech is never cut mid-utterance. Targets requiring more than 4x compression are rejected. |
+| `postprocess_output` | `bool` | `false` | Trim leading/trailing silence and apply 10 ms edge fades to offline output before duration fitting. Streaming chunk events are not postprocessed. |
 | `text_chunk_size` | `int` | `128` | Maximum characters per long-form chunk. Declared range: minimum 1. |
 | `skip_empty_chunks` | `bool` | `false` | Log and skip chunks that emit EOS before producing audio. The request fails if all chunks are empty. |
 | `text_chunk_mode` | `word_budget`, `tag_aware`, `japanese`, `endline` | `tag_aware` | Framework text chunking mode. |
@@ -362,6 +364,27 @@ An existing intermediate can be reused with `--input-gguf` in place of `--output
 backbone matrices; `--embedding-type` selects the text embedding format. Keep the
 embedding at a CUDA-supported lookup type such as Q8_0 or Q4_0. Conversion uses
 CPU PyTorch dependencies managed by uv and does not load weights onto a GPU.
+
+### Native FP8 experts
+
+`--expert-type fp8_e4m3` stores the routed experts as the checkpoint's own FP8
+E4M3 codes and FP32 scales instead of requantizing them. It needs a checkpoint
+whose experts are FP8 with `_scale_inv` tensors, and it must export from that
+checkpoint: use `--output`, not `--input-gguf`.
+
+```bash
+uv run --python 3.12 tools/gguf/fish_drama3_convert.py \
+  --checkpoint models/drama-3-original \
+  --output models/drama3-fp8-intermediate.gguf \
+  --expert-type fp8_e4m3 --embedding-type f16 \
+  --quantized-output models/drama-3-backbone-8bit-experts-FP8.gguf \
+  --gguf-tool build/bin/audiocpp_gguf
+```
+
+The package is about 37 GB. Metal has FP8 kernels. The CPU backend can run the
+format, but decodes it to F32 on the fly and is many times slower than Q8_0.
+CUDA, Vulkan and other backends have no FP8 kernels, so use a K-quant or Q8_0
+package there.
 
 ## Disk-backed experts
 
@@ -586,6 +609,36 @@ the selected prompt within `fish_drama3.context_length`. Reductions are logged,
 and `reached_limit` reports reaching this effective budget. A required prompt
 that leaves no generation room is still rejected. These rules apply to both
 offline and streaming generation.
+
+### Exact duration without truncating speech
+
+Drama 3 is autoregressive and has no native duration conditioning, so shortening
+`max_tokens` to hit a target length would cut the final word. Instead,
+`duration_sec` lets generation complete normally and then fits the whole take to
+the requested duration:
+
+- If the take is longer than `duration_sec`, it is time-compressed with
+  pitch-preserving WSOLA until it reaches exactly that length. Every generated
+  word stays in the output.
+- If the take is shorter, silence is appended to reach exactly `duration_sec`.
+- `postprocess_output` is `false` by default, so the raw generated audio is
+  fitted directly. Set `postprocess_output=true` to trim leading/trailing
+  silence and apply short 10 ms edge fades before duration fitting.
+
+`duration_sec` requires offline mode (`mode: "offline"`). In streaming mode the
+request is rejected because chunk events are emitted while generation is still
+running. The result length is rounded to `duration_sec * sample_rate` samples
+(44.1 kHz for the standard Drama 3 packages). The generated take artifact still
+contains the complete, unmodified acoustic codes.
+
+If fitting the take would require more than 4x time compression, the request is
+rejected with an invalid-request error instead of falling back to resampling,
+which would change pitch. Request a longer `duration_sec` in that case.
+
+```powershell
+--request-option duration_sec=2.5
+--request-option postprocess_output=true
+```
 
 ### Repetition and chunk size
 

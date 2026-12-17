@@ -46,6 +46,8 @@ add_engine_test(conv_transpose_fast_path_test tests/unittests/test_conv_transpos
 
 # cuda
 if (ENGINE_ENABLE_CUDA)
+    add_engine_test(cuda_implicit_conv3d_test tests/unittests/test_cuda_implicit_conv3d.cpp)
+    set_tests_properties(cuda_implicit_conv3d_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(cuda_conv_transpose_1d_test tests/unittests/test_cuda_conv_transpose_1d.cu)
     set_target_properties(cuda_conv_transpose_1d_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     target_compile_options(cuda_conv_transpose_1d_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
@@ -99,6 +101,11 @@ if (ENGINE_ENABLE_METAL)
     target_link_libraries(metal_f32_matmul_test PRIVATE ggml ggml-metal)
     add_test(NAME metal_f32_matmul_test COMMAND metal_f32_matmul_test)
     set_tests_properties(metal_f32_matmul_test PROPERTIES
+        SKIP_RETURN_CODE 77 LABELS "extended;metal")
+    add_executable(metal_fp8_e4m3_test tests/unittests/test_metal_fp8_e4m3.cpp)
+    target_link_libraries(metal_fp8_e4m3_test PRIVATE ggml ggml-metal)
+    add_test(NAME metal_fp8_e4m3_test COMMAND metal_fp8_e4m3_test)
+    set_tests_properties(metal_fp8_e4m3_test PROPERTIES
         SKIP_RETURN_CODE 77 LABELS "extended;metal")
     add_executable(metal_im2col_3d_test tests/unittests/test_metal_im2col_3d.cpp)
     target_link_libraries(metal_im2col_3d_test PRIVATE ggml ggml-metal)
