@@ -50,7 +50,7 @@ audio.cpp is built for real end-to-end execution rather than one-off model demos
 
 ## Features
 
-⭐ **170 audio model families and 268+ variants.** Run TTS, ASR, music generation, voice cloning, conversion, separation, and more locally through a shared CLI and server API.
+⭐ **171 audio model families and 268+ variants.** Run TTS, ASR, music generation, voice cloning, conversion, separation, and more locally through a shared CLI and server API.
 
 ⭐ **Built-in WebUI.** Generate and clone voices in Studio, compare models in Arena, manage models and voice libraries, and assemble narration with reusable speakers and passage editing in the TTS app.
 
@@ -127,7 +127,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **fish_drama3** (C)<br>[@JarodMica](https://github.com/JarodMica) (base)<br>[@Th-Underscore](https://github.com/Th-Underscore) (small) | TTS, Clone, Ctrl, Edit | auto | [Drama 3 / Drama3-small](docs/models/fish_drama3.md) | Mixed Q2_K/Q3_K/Q4_K GGUF, IQ3_XXS (small), Stream |
 | **gigaedge_tts** (C)<br>[@Ruslan](https://github.com/Ruslan) | TTS | ru | [GigaEdge TTS](docs/models/gigaedge_tts.md) | GGUF FP32/F16, Stream |
 | **glm_tts** (C)<br>Mirek [@mirek190](https://github.com/mirek190) | TTS, Clone | zh, en | [GLM-TTS](docs/models/glm_tts.md) | GGUF |
-| **gradium_phonon** | TTS | en/fr/de/es/pt | [Phonon 31M EN, 40M FR/Multilingual](docs/models/gradium_phonon.md) | GGUF Q8, Safetensors, Stream |
+| **gradium_phonon** | TTS | en, fr, de, es, pt, ar, nl, fi, hi, it, ja, ko, no, pl, sv | [Phonon 31M EN, 40M per-language/Multilingual](docs/models/gradium_phonon.md) | GGUF Q8, Safetensors, Stream |
 | **haru** (C) | Dialogue, S2S · Conversation | en, es, pt, de, fr, zh, ja, ru, ko | [Haru-4B, Haru-122B-A10B-Preview](docs/community_models/haru.md) | GGUF Q8_0, mixed IQ2_S/IQ4_XS, Stream |
 | **higgs_audio_tts** | TTS, Clone, Ctrl | auto | [Higgs Audio v3 TTS 4B](docs/models/higgs_audio_tts.md) | GGUF 16/Q8, Stream |
 | **index_tts2** | TTS, Clone, Ctrl | zh, en, ja, es, ar | [IndexTTS-2](docs/models/index_tts2.md)<br>IndexTTS-2.5 | GGUF 16/Q8, Stream |
@@ -138,6 +138,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **kitten_tts** (C)<br>Community | TTS | en + 15 | [Mini 0.8, TTS2 Mini](docs/models/kitten_tts.md) | GGUF FP32 |
 | **kitten_tts2** (C)<br>[@dignome](https://github.com/dignome) | TTS, Clone | en, ar, zh, fr, de, hi, it, pt, ru, es, nl, id, ja, ko, pl, tr | [Kitten TTS 2](docs/models/kitten_tts2.md) | GGUF Q8/Q4; BF16 (previous checkpoint) |
 | **kokoro_tts** | TTS | en-us, en-gb, es, fr, hi, it, ja, pt-br, zh | [Kokoro 82M](docs/models/kokoro_tts.md) | Safetensors, local GGUF BF16/Q8, Stream |
+| **chotu_tts** | TTS | en | [Chotu-TTS v0.3](docs/models/chotu_tts.md) | Experimental, CPU, GGUF F32, Stream |
 | **kugelaudio** | TTS, Clone | European multilingual | [KugelAudio-0-Open](docs/models/kugelaudio.md) | GGUF BF16 / Q8_0 / Q4_K, Stream |
 | **lfm2_audio** (C)<br>[@ykhrustalev](https://github.com/ykhrustalev) / Liquid AI | ASR, TTS, S2S · Conversation | en, ja | [LFM2.5-Audio](docs/models/lfm2_audio.md) | GGUF F32/16/Q8/Q4, Stream |
 | **lfm3_audio** (C)<br>Community | ASR, TTS, S2S · Conversation | en, ar, da, de, el, es, fi, fr, he, it, ja, ko, nl, pl, pt, sv, tr, zh | [LFM3-Audio](docs/models/lfm3_audio.md) | GGUF BF16/16/Q8/Q4, Safetensors, Stream, experimental |
@@ -192,15 +193,18 @@ Core and community models are grouped by task and listed alphabetically within e
 | **citrinet_asr** | ASR | en | [Citrinet-256](docs/asr.md#citrinet-asr) | GGUF Q8 |
 | **cohere_asr** | ASR | en, fr, de, es, it, pt, nl, pl, el, ar, ja, zh, vi, ko | [Cohere Transcribe 03-2026](docs/models/cohere_asr.md) | GGUF BF16/Q8/Q4_0 |
 | **cohere_asr2** | ASR, alignment | ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh | [Cohere Transcribe 2.0 / Nano](docs/models/cohere_asr2.md) | GGUF BF16/Q8 |
-| **confucius4_r2t2** (C)<br>[@davidxifeng](https://github.com/davidxifeng) | ASR | 30 languages | [Confucius4-R2T2](docs/models/r2t2.md) | Safetensors, GGUF F16/Q8/Q4, Stream |
+| **confucius4_r2t2** (C)<br>[@davidxifeng](https://github.com/davidxifeng) | ASR | 30 languages | [Confucius4-R2T2](docs/models/r2t2.md) (1.7B & 0.6B) | Safetensors, GGUF F16/Q8/Q6/Q4/Q3/IQ4, Stream |
 | **crisperwhisper** | ASR, Align | 99 language codes | [CrisperWhisper 2.0 Large](docs/models/crisperwhisper.md)<br>[Whisper large-v3-turbo, TheWhisper large-v3-turbo](docs/models/crisperwhisper.md#plain-whisper-checkpoints) | GGUF BF16/Q8/Q4_K, Stream |
 | **earshot2_vad** (C)<br>[@Etherll](https://github.com/Etherll) | VAD | lang agnostic | [Earshot 2 VAD](docs/models/earshot2_vad.md) | Bundled, Stream |
 | **earshot_vad** (C)<br>[@Etherll](https://github.com/Etherll) | VAD | lang agnostic | [Earshot VAD](docs/models/earshot_vad.md) | Bundled, Stream |
 | **edda_asr** (C)<br>Lars Karlslund [@lkarlslund](https://github.com/lkarlslund) | ASR | da | [Edda v0.2 large](docs/models/edda_asr.md) | Safetensors, GGUF 16/Q8, Stream |
 | **firered_vad** | VAD | lang agnostic | [FireRed VAD / Stream-VAD](docs/models/firered_vad.md) | GGUF F32/F16/Q8, Stream |
+| **fish_atd** (C) | Turn detection | auto | [Fish Realtime1-Mini ATD](docs/community_models/fish_realtime.md#turn-detection) | GGUF, Stream |
+| **fish_realtime** (C) | Audio understanding | auto | [Fish Realtime1-Mini Thinker](docs/community_models/fish_realtime.md#thinker) | GGUF, Stream |
 | **fluid_speech** (C)<br>FluidVoice Labs | ASR | auto, bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, it, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, uk | [Fluid Speech Pro / Clean](docs/models/fluid_speech.md) | GGUF F16/Q8, Stream |
 | **fun_asr_nano**<br>[@LauraGPT](https://github.com/LauraGPT) (FunASR team) | ASR | auto, zh, en, ja | [Fun-ASR-Nano-2512](docs/models/fun_asr_nano.md) | GGUF 16/Q8 |
 | **gigaam_asr** | ASR | 21 languages with Multilingual-v2 | [GigaAM v3 CTC](docs/models/gigaam_asr.md)<br>GigaAM v3 RNN-T<br>GigaAM v3 E2E CTC<br>GigaAM v3 E2E RNN-T<br>GigaAM Multilingual CTC<br>GigaAM Multilingual Large CTC<br>GigaAM-v4 RNN-T<br>GigaAM Multilingual-v2 RNN-T | GGUF F16/F32, Q8 and Stream for Zapformer |
+| **gigaam_vad** (C)<br>[@Ruslan](https://github.com/Ruslan) | VAD | lang agnostic | [GigaAM VAD](docs/models/gigaam_vad.md) | GGUF F32 |
 | **granite5asr** (C)<br>[@ampersandru](https://github.com/ampersandru) | ASR | en, fr, de, es, pt, it, ja | [IBM Granite Speech 5.0 470M TurboCTC](docs/models/granite5asr.md) | GGUF Q8, Stream |
 | **granite_speech5** (C) | ASR | en, fr, de, es, pt, ja | [IBM Granite Speech 5.0 2B](docs/models/granite_speech5.md) | Safetensors, GGUF orig/Q8 |
 | **haas_asr** (C)<br>Third Intelligence | ASR | ja | [Haas-ja-v1.0](docs/models/haas.md) | GGUF F16/Q8, Stream |
@@ -230,6 +234,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **qwen_audio_jev** | Classify, Audio understanding | multilingual | [Qwen-Audio-Jev Tiny](docs/models/qwen_audio_jev.md) | [GGUF](https://huggingface.co/audio-cpp/Audio-Decision/tree/main/qwen-audio-jev), Safetensors, Stream |
 | **qwen3_asr** | ASR | zh, en, yue, ar, de, fr, es, pt, id, it, ko, ru, th, vi, ja, tr, hi, ms, nl, sv, da, fi, pl, cs, fil, fa, el, ro, hu, mk | [Qwen3-ASR 0.6B / 1.7B](docs/models/qwen3_asr.md)<br>QwenCleo-ASR (Egyptian Arabic)<br>Fourier 2B (English) | GGUF 16/Q8, Safetensors, Stream, LoRA |
 | **qwen3_forced_aligner** | Align | zh, yue, en, de, es, fr, it, pt, ru, ko, ja | [Qwen3-ForcedAligner-0.6B](docs/models/qwen3_forced_aligner.md) | GGUF 16/Q8 |
+| **redimnet** (C)<br>[@skammer](https://github.com/skammer) | Speaker embedding | lang agnostic | [ReDimNet2+ LMFT](docs/models/speaker_encoders.md) | GGUF F32, 192D |
 | **samsone** | Audio understanding | en | [SAMSONE 99M](docs/models/samsone.md)<br>SAMSONE 134M<br>SAMSONE 356M | GGUF BF16/Q8 |
 | **sense_asr** (C)<br>Jason Chen [@jasonchen31](https://github.com/jasonchen31)<br>[@LauraGPT](https://github.com/LauraGPT) / FunASR | ASR | auto, zh, en, yue, ja, ko, pt, ru, es, it, fr, de, nl, pl, tr, ar, hi, vi, th, id, ms, fa, nospeech | [SenseVoice-Small](docs/models/sense_asr.md) | GGUF Q8, Stream |
 | **sherpa_kws** | Wake | model dependent | [sherpa-onnx Zipformer](docs/models/sherpa_kws.md) | GGUF F32, Stream |
@@ -242,6 +247,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **vibevoice_asr** | ASR | auto | [VibeVoice ASR](docs/models/vibevoice_asr.md) | GGUF 16/Q8 |
 | **vibevoice_asr_streaming** | ASR | en, zh, es, pt, de, ja, ko, fr, ru, it | [VibeVoice ASR Streaming 7B / 1.5B](docs/models/vibevoice_asr.md#vibevoice-asr-streaming-7b) | GGUF BF16/Q8/Q4, Stream |
 | **voxtral_realtime** | ASR | auto | [Voxtral-Mini-4B-Realtime-2602](docs/models/voxtral_realtime.md) | GGUF 16/Q8/Q4, Stream |
+| **wespeaker** (C)<br>[@skammer](https://github.com/skammer) | Speaker embedding | lang agnostic | [WeSpeaker ResNet34-LM](docs/models/speaker_encoders.md) | GGUF F32, 256D |
 | **whistle_asr** (C)<br>[@bumpyclock](https://github.com/bumpyclock) | ASR | en, de, fr, es, it, nl, pl | [Whistle ASR](docs/models/whistle_asr.md) | GGUF F32, Safetensors F32 |
 
 ### Audio Conversion And Processing
@@ -250,6 +256,7 @@ Core and community models are grouped by task and listed alphabetically within e
 |---|---|---|---|---|
 | **apollo** | S2S · Music restoration | lang agnostic | [Apollo](docs/models/apollo.md) | GGUF F32 |
 | **audiosr** | S2S · Super-resolution | lang agnostic | [AudioSR Basic](docs/models/audiosr.md) | GGUF F32 |
+| **beat_this** (C) | MIDI · Beat tracking | music | [Beat This! final0 / small0](docs/models/beat_this.md) | GGUF F32 |
 | **dbs** | Sep · Cinematic soundtrack separation | lang agnostic | [DBS](docs/models/dbs.md) | GGUF F32 |
 | **bs_roformer**<br>[@mirek190](https://github.com/mirek190) | Sep | lang agnostic | [BS-RoFormer ep368 / SW six-stem](docs/audio_tools.md#bs-roformer) | GGUF Q8; F32 (SW) |
 | **builtin_audio_utils** | S2S · Denoising / Enhancement | lang agnostic | [RNNoise](docs/audio_tools.md#built-in-audio-utilities)<br>DeepFilterNet2<br>ZipEnhancer<br>GTCRN Streaming<br>GTCRN DNS3<br>GTCRN VCTK<br>FlashSR | Safetensors |
@@ -260,6 +267,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **mel_band_roformer** | Sep | lang agnostic | [Mel-Band RoFormer](docs/audio_tools.md#mel-band-roformer) | GGUF 16/Q8 |
 | **miocodec** | Codec, VC | lang agnostic | [MioCodec v2](docs/audio_tools.md#miocodec) | GGUF 16/Q8 |
 | **mossformer2** | Sep, S2S · Enhancement / Super-resolution | lang agnostic | [MossFormer2 SS 16K / SE 48K / SR 48K](docs/models/mossformer2.md) | GGUF F32/F16 |
+| **overtone** (C) | S2S · Bandwidth extension | lang agnostic | [Overtone base / small](docs/models/overtone.md) | GGUF F16 |
 | **rosvot** | MIDI | music | [ROSVOT singing transcription](docs/models/rosvot.md) | GGUF F32 |
 | **muscriptor** | MIDI | music | [MuScriptor Small/Medium/Large](docs/models/muscriptor.md) | GGUF F32, Stream |
 | **realtime_reuse** (C) | S2S · Speech enhancement | lang agnostic | [Real-time RE-USE](docs/models/realtime_reuse.md) | GGUF F32, Stream |
@@ -270,6 +278,7 @@ Core and community models are grouped by task and listed alphabetically within e
 | **seed_vc** | VC | lang agnostic | [SeedVC XLS-R + HiFT](docs/models/seed_vc.md)<br>SeedVC Whisper-small + BigVGAN | GGUF 16/Q8 |
 | **sheetsage2** | MIDI | music | [SheetSage2](docs/audio_tools.md#sheetsage2) | GGUF orig |
 | **sidon** | S2S · Speech restoration | lang agnostic | [Sidon v0.1](docs/models/sidon.md) | GGUF F32 |
+| **dialogue_sidon2** | Sep · Dialogue restoration | lang agnostic | [DialogueSidon2](docs/models/dialogue_sidon2.md) | GGUF F16 / Q8_0 |
 | **tf_gridnet** | Sep | lang agnostic | [TF-GridNet WSJ0-2mix](docs/models/tf_gridnet.md) | GGUF F32 |
 | **tone_color_vc** | VC | lang agnostic | [Tone Color VC](docs/models/tone_color_vc.md) | GGUF F32/F16 |
 | **universr** | S2S · Super-resolution | lang agnostic | [UniverSR Audio / Speech](docs/models/universr.md) | GGUF F32 |
@@ -955,6 +964,65 @@ More server examples are in [app/server/README.md](app/server/README.md).
 Pipelines are an experimental JSON workflow feature for chaining multiple model and audio-processing steps behind one CLI command. A pipeline can define default inputs, let users override them with `--workflow-input key=value`, split long media into model-sized chunks, merge text or audio outputs back together, write intermediate artifacts under `--out-dir`, and copy the declared `final_audio` to `--out`.
 
 This is the higher-level layer for production-style audio jobs: redubbing, batch cleanup, long-form narration, voice conversion, source-separation workflows, transcription-plus-alignment, and future workflows that combine translation, diarization, denoise, enhancement, or review steps as those model surfaces are wired into the framework.
+
+For batch voice cloning, [verify speaker similarity](docs/models/speaker_encoders.md#batch-voice-cloning) and pass only accepted clips to later steps.
+
+To reuse one offline session across steps, give the first step a literal `session_id` and set its model, task and session settings there. Later steps with that ID supply their own requests and outputs. For example, these two steps load the ASR model once.
+
+```json
+{
+  "steps": [
+    {"id":"first", "type":"model", "session_id":"asr", "family":"qwen3_asr", "model":"asr.gguf", "task":"asr",
+     "request":{"audio":"first.wav"}, "text_out":"${out_dir}/first.txt"},
+    {"id":"second", "type":"model", "session_id":"asr",
+     "request":{"audio":"second.wav"}, "text_out":"${out_dir}/second.txt"}
+  ]
+}
+```
+
+A session stays resident through intervening steps and is released after its last use in that run. Both `model` and `chunked_model` can reuse it, including with `foreach`. Declare the session before a `chunked_model` loop. Omit `session_id` when steps need independent model state.
+
+Use a step's `inputs` map to pass results directly from an earlier single `model` step. For example, an ASR step can use `"inputs":{"audio":"clone.audio"}` alongside `"request":{"language":"en"}`. Supply each input only once.
+
+| Destination | Source |
+| --- | --- |
+| `model` audio or voice_ref | `clone.audio` or a named output such as `separate.outputs.vocals` |
+| `model` artifacts | `encode.artifacts` (all artifacts) |
+| `format_subtitles` words | `transcribe.words` (requests timestamps automatically) |
+
+A referenced producer skips automatic file output unless you specify `audio_out` or `out_dir`. Explicit `text_out` and `words_out` still work. Results remain in memory until the last consuming step finishes. Use `${step.text}` for text and the existing path references for file-based steps.
+
+**Bounded batches**
+
+Set `"batch_size": 4` at the top level of a pipeline JSON file to process up to four inputs through consecutive linked `foreach` steps before starting the next group. Omit the field or set it to zero to finish each step across all inputs before moving on.
+
+Items run sequentially in input order. Steps sharing a named model session run in separate groups. A step that needs a completed count, report or whole batch waits for its producer to finish. The manifest reports totals across all groups. The cap limits work in progress. Input discovery, reports, batches needed by later branches and files on disk can still scale with the full input set. Model sessions stay loaded across groups, which can increase peak VRAM when several models share a GPU.
+
+**Adding a pipeline or step type**
+
+Compose existing steps in a JSON file and pass it to `--pipeline`. New pipelines require no C++ registration.
+
+For a new built-in step type, make two changes in [workflow.cpp](app/workflow/workflow.cpp).
+
+1. Implement `void handle_example(const engine::io::json::Value & step, WorkflowContext & context)` inside `namespace handlers`. Read the step's parameters there.
+2. Add `{"example", {handle_example}}` to `builtin_step_handlers` and rebuild. JSON steps can now use `"type": "example"`.
+
+[WorkflowHandler](app/workflow/workflow.h) accepts these fields in order. Only `run` is required.
+
+| Field | When to use it |
+| --- | --- |
+| `run` | Execute the step. The runner calls it once per item for `foreach` by default. |
+| `plan` | Validate raw parameters or plan shared resources before any step runs. |
+| `produces_result` | Allow later steps to reference a single result. If `context.outputs` contains the step ID, store the result in that entry. |
+| `handles_foreach` | Take control of iteration or reject it. By default the runner calls `run` once for the whole step. |
+| `finish` | Run once after the step succeeds and last-use inputs are released. Use RAII for resources that must also be released on failure. |
+| `supports_slices` | For handlers that own iteration, allow one `run` per group. Use `context.slice_state(local)` for per-step state and `context.last_slice` to finalize reports. |
+
+**When to use `plan`**
+
+The runner calls each step's optional `plan` callback once in JSON order, before it expands workflow inputs or executes any step. Use it to check the raw configuration or count shared resources. Leave checks that need expanded values or earlier results to `run`.
+
+For example, if three steps share a `session_id`, their `plan` callbacks count three uses and reject conflicting session settings. The first `run` loads the model and creates the session. Each successful step's `finish` subtracts one use. The third releases the session. A `foreach` step counts as one use regardless of its item count.
 
 The included same-language speech redub pipeline transcribes long speech in chunks with Qwen3 ASR, merges the transcript, then regenerates the speech in a target reference voice with Qwen3 TTS. The default test input `assets/resources/speech.wav` is about 418 seconds long and was generated from an 8,091-character speech text, so it exercises long-audio split and merge behavior rather than a short one-shot request:
 

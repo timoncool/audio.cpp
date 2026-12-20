@@ -10,6 +10,23 @@
 
 namespace engine::text {
 
+bool is_unicode_letter(uint32_t cp) noexcept {
+    if (cp < 128) return is_ascii_alpha(cp);
+    const auto category = utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return category >= UTF8PROC_CATEGORY_LU && category <= UTF8PROC_CATEGORY_LO;
+}
+
+bool is_unicode_number(uint32_t cp) noexcept {
+    if (cp < 128) return is_ascii_digit(cp);
+    const auto category = utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return category >= UTF8PROC_CATEGORY_ND && category <= UTF8PROC_CATEGORY_NO;
+}
+
+bool is_unicode_mark(uint32_t cp) noexcept {
+    const auto category = utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return category >= UTF8PROC_CATEGORY_MN && category <= UTF8PROC_CATEGORY_ME;
+}
+
 bool is_unicode_other(uint32_t cp) noexcept {
     if (cp < 0x80) return cp < 0x20 || cp == 0x7F;
     const auto category = utf8proc_category(static_cast<utf8proc_int32_t>(cp));
@@ -88,7 +105,6 @@ std::string repair_utf8(std::string_view input) {
 
 namespace {
 
-// Private cursor: callers consume complete operations, never decoding machinery.
 struct Character {
     uint32_t value;
     size_t width;
@@ -100,15 +116,10 @@ struct Character {
 }
 
 Character read(std::string_view input, size_t offset) {
-    const auto first = static_cast<unsigned char>(input[offset]);
-    if (first < 0x80) return {first, 1};
-    utf8proc_int32_t value;
-    const auto remaining = input.size() - offset;
-    const auto width = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t *>(input.data() + offset),
-        static_cast<utf8proc_ssize_t>(remaining < 4 ? remaining : 4), &value);
-    if (width < 0) invalid_utf8(offset);
-    return {static_cast<uint32_t>(value), static_cast<size_t>(width)};
+    char32_t value;
+    const auto width = try_decode_first(input.substr(offset), value);
+    if (!width) invalid_utf8(offset);
+    return {value, width};
 }
 
 template<typename Output>
@@ -149,6 +160,21 @@ size_t leading_bytes(std::string_view input) {
 
 }  // namespace
 
+size_t try_decode_first(std::string_view input, char32_t & value) noexcept {
+    if (input.empty()) return 0;
+    const auto first = static_cast<unsigned char>(input.front());
+    if (first < 0x80) {
+        value = first;
+        return 1;
+    }
+    utf8proc_int32_t cp;
+    const auto width = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(input.data()),
+        static_cast<utf8proc_ssize_t>(std::min<size_t>(4, input.size())), &cp);
+    if (width <= 0) return 0;
+    value = static_cast<char32_t>(cp);
+    return static_cast<size_t>(width);
+}
+
 char32_t first_codepoint(std::string_view input) {
     if (input.empty()) throw std::invalid_argument("empty input has no first codepoint");
     return read(input, 0).value;
@@ -168,8 +194,9 @@ std::vector<CodepointSpan> codepoint_spans(std::string_view input) {
     std::vector<CodepointSpan> spans;
     spans.reserve(leading_bytes(input));
     for (size_t offset = 0; offset < input.size();) {
-        const auto width = read(input, offset).width;
+        const auto [value, width] = read(input, offset);
         auto & span = spans.emplace_back();
+        span.codepoint = value;
         span.start = offset;
         span.end = offset + width;
         span.text = std::string_view(input.data() + offset, width);

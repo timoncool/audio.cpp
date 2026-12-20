@@ -4,6 +4,7 @@
 |---|---|---|---|
 | Apollo | `apollo` | `s2s` music restoration | [Apollo](models/apollo.md) |
 | AudioSR | `audiosr` | `s2s` audio super-resolution | [AudioSR](#audiosr) |
+| Beat This! | `beat_this` | `midi` beat and downbeat tracking | [Beat This!](models/beat_this.md) |
 | BS-RoFormer | `bs_roformer` | `sep` | [BS-RoFormer](#bs-roformer) |
 | Built-in audio utilities | `builtin_audio_utils` | `s2s` denoise/enhance/super-resolution | [Built-in audio utilities](#built-in-audio-utilities) |
 | Chatterbox | `chatterbox` | `vc` (also TTS and cloning) | [Chatterbox](tts.md#chatterbox) |
@@ -31,6 +32,7 @@
 | SheetSage2 | `sheetsage2` | `midi` audio to ABC score | [SheetSage2](#sheetsage2) |
 | Sidon | `sidon` | `s2s` single-speaker speech restoration | [Sidon](models/sidon.md) |
 | SoulX-Singer SVC | `soulx_singer` | `svc` singing voice conversion | [SoulX-Singer](models/soulx_singer.md) |
+| DialogueSidon2 | `dialogue_sidon2` | `sep` two-speaker dialogue separation and restoration | [DialogueSidon2](models/dialogue_sidon2.md) |
 | TF-GridNet | `tf_gridnet` | `sep` | [TF-GridNet](models/tf_gridnet.md) |
 | Tone Color VC | `tone_color_vc` | `vc` | [Tone Color VC](models/tone_color_vc.md) |
 | UniverSR | `universr` | `s2s` audio/speech super-resolution | [UniverSR](models/universr.md) |

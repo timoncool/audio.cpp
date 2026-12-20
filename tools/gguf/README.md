@@ -27,6 +27,7 @@ Reference runners, fixture generators and parity/lifecycle tests belong under `t
 | [audio8_tts/audio8_tts_codec_prepare.py](audio8_tts/audio8_tts_codec_prepare.py) | Prepare source weights or package assets |
 | [audio8_tts/audio8_tts_convert.py](audio8_tts/audio8_tts_convert.py) | Model weights to GGUF |
 | [auk_convert.py](auk_convert.py) | Model weights to GGUF |
+| [beat_this_convert.py](beat_this_convert.py) | Beat This! final0 and small0 checkpoints to F32 GGUF |
 | [bs_roformer_weights_prepare.py](bs_roformer_weights_prepare.py) | Prepare source weights or package assets |
 | [canary_asr_weights_prepare.py](canary_asr_weights_prepare.py) | Prepare source weights or package assets |
 | [ced_convert.py](ced_convert.py) | Model weights to GGUF |
@@ -49,6 +50,7 @@ Reference runners, fixture generators and parity/lifecycle tests belong under `t
 | [fish_drama3_convert.py](fish_drama3_convert.py) | Model weights to GGUF |
 | [fluid_speech_convert.py](fluid_speech_convert.py) | Model weights to GGUF |
 | [gigaam_asr_convert.py](gigaam_asr_convert.py) | Model weights to GGUF |
+| [gigaam_vad_convert.py](gigaam_vad_convert.py) | Model weights to GGUF |
 | [glm_tts_weights_prepare.py](glm_tts_weights_prepare.py) | Prepare source weights or package assets |
 | [granite5asr_convert.py](granite5asr_convert.py) | Model weights to GGUF |
 | [haas_asr_convert.py](haas_asr_convert.py) | Model weights to GGUF |

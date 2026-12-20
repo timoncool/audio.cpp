@@ -1,4 +1,22 @@
 {
+  "fish_realtime": [
+    {"name":"moe_cpu_expert_layers","type":"number","scope":"session","session_option":"moe_cpu_expert_layers","label":"CPU expert layers","minimum":0,"step":1,"info":"Move routed experts for the first N layers to RAM."},
+    {"name": "system_prompt", "type": "text", "label": "System prompt", "info": "Optional system message."},
+    {"name": "instruct", "type": "text", "label": "Instruct", "info": "Instruction before the user's audio."},
+    {"name": "enable_thinking", "type": "bool", "label": "Enable thinking", "info": "Allow reasoning before the reply.", "default": true},
+    {"name": "max_tokens", "type": "number", "label": "Max tokens", "info": "Generation budget including reasoning.", "default": 512, "minimum": 1, "maximum": 2048},
+    {"name": "temperature", "type": "number", "label": "Temperature", "info": "Sampling temperature. Zero selects greedy decoding.", "default": 0.6, "minimum": 0, "maximum": 2, "step": 0.05},
+    {"name": "top_p", "type": "number", "label": "Top p", "info": "Cumulative probability cutoff.", "default": 0.9, "minimum": 0, "maximum": 1, "step": 0.05},
+    {"name": "top_k", "type": "number", "label": "Top k", "info": "Candidate count. Zero disables the cutoff.", "default": 30, "minimum": 0},
+    {"name": "seed", "type": "number", "label": "Seed", "info": "Sampling seed.", "minimum": 0, "maximum": 4294967295}
+  ],
+  "fish_atd": [
+    {"name": "playing", "type": "bool", "label": "Playing", "info": "Assistant playback state for the input audio.", "default": false},
+    {"name": "reply_spans", "type": "text", "label": "Reply spans", "info": "JSON list of assistant playback intervals in seconds, e.g. [[2.0,5.5]]."},
+    {"name": "soft_reset_chunks", "type": "number", "label": "Soft reset chunks", "info": "Allow a context reset at a quiet turn boundary after this many chunks.", "default": 906, "minimum": 1, "maximum": 1999},
+    {"name": "hard_reset_chunks", "type": "number", "label": "Hard reset chunks", "info": "Reset the model context after this many chunks, including preroll.", "default": 2000, "minimum": 2, "maximum": 2000},
+    {"name": "preroll_chunks", "type": "number", "label": "Preroll chunks", "info": "Leading 320 ms silence chunks used to prime the decoder.", "default": 4, "minimum": 0, "maximum": 32}
+  ],
   "dbs": [
     {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "scope": "session", "session_option": "dbs.exec_plan", "info": "Set lstm.impl to ggml or cudnn. CUDA automatically uses cuDNN when available; explicit cudnn requires a compatible build.", "default": "{}"}
   ],
@@ -19,7 +37,7 @@
     {"name": "duration_sec", "type": "number", "label": "Duration sec", "minimum": 0.1, "maximum": 60, "info": "Optional duration per text chunk; otherwise estimated from the text."},
     {"name": "text_chunk_size", "type": "number", "label": "Text chunk size", "minimum": 1, "step": 1, "default": 200},
     {"name": "text_chunk_mode", "type": "choice", "label": "Text chunk mode", "choices": ["word_budget", "default", "tag_aware", "endline"], "default": "word_budget"},
-    {"name": "weight_type", "type": "choice", "label": "Weight type", "scope": "session", "session_option": "weight_type", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Weight storage precision.", "default": "native"}
+    {"name": "weight_type", "type": "choice", "label": "Weight type", "scope": "session", "session_option": "longcat_audiodit2.weight_type", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Weight storage precision.", "default": "native"}
   ],
   "magenta_realtime_3": [
     {"name": "temperature", "type": "number", "label": "Temperature", "minimum": 0, "default": 1},
@@ -324,6 +342,12 @@
     {"name":"min_silence_duration_ms","type":"number","label":"Minimum silence (ms)","default":200,"minimum":0,"step":10},
     {"name":"speech_pad_ms","type":"number","label":"Speech padding (ms)","default":0,"minimum":0,"step":10}
   ],
+  "gigaam_vad": [
+    {"name":"segmentation","type":"choice","label":"Segmentation","default":"speech","choices":["speech","longform"]},
+    {"name":"threshold","type":"number","label":"Speech threshold","default":0.5,"minimum":0,"maximum":1,"step":0.05},
+    {"name":"neg_threshold","type":"number","label":"Speech end threshold","default":0.35,"minimum":0,"maximum":1,"step":0.05},
+    {"name":"min_silence_duration_ms","type":"number","label":"Minimum silence (ms)","default":100,"minimum":0,"step":10}
+  ],
   "edda_asr": [
     {"name":"speculative","type":"bool","label":"Speculative decoding","default":true,"info_en":"Draft up to 15 tokens per edda pass with the hurtig drafter; output matches greedy decoding."},
     {"name":"num_beams","type":"number","label":"Beam count","default":1,"minimum":1,"maximum":16,"step":1,"info_en":"1 decodes greedily; larger values run beam search without the drafter."},
@@ -366,6 +390,10 @@
     {"name":"keywords_score","type":"number","label":"Keyword score","default":1,"minimum":0,"step":0.1},
     {"name":"keywords_threshold","type":"number","label":"Keyword threshold","default":0.25,"minimum":0,"maximum":1,"step":0.05},
     {"name":"num_trailing_blanks","type":"number","label":"Trailing blanks","default":1,"minimum":0,"step":1}
+  ],
+  "dialogue_sidon2": [
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s)","default":30,"minimum":0.02,"maximum":120,"step":1},
+    {"name":"audio_chunk_overlap_sec","type":"number","label":"Chunk overlap (s)","default":5,"minimum":0,"step":0.1}
   ],
   "tf_gridnet": [
     {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s, 0 = whole recording)","default":2.4,"minimum":0,"step":0.1},
@@ -799,14 +827,14 @@
     {"name": "sampler_mode", "type": "choice", "label": "Sampler", "default": "ab3", "choices": ["ab3", "euler"]},
     {"name": "loop_depth", "type": "choice", "label": "Language-model loop depth", "default": "2", "choices": ["1", "2", "3"]},
     {"name": "generate_score", "type": "bool", "label": "Generate ABC score", "default": false, "info": "Generate a musical score before the music tokens."},
-    {"name": "mem_saver", "type": "bool", "label": "Memory saver", "default": false, "info": "Use CPU text encoding and decoder tiles capped at 64 frames. Trades speed for lower VRAM.", "scope": "session", "session_option": "mem_saver"},
-    {"name": "decoder_tile_frames", "type": "number", "label": "Decoder tile frames", "default": 128, "minimum": 33, "maximum": 128, "step": 1, "precision": 0, "info": "Includes 32 frames of context. Smaller tiles reduce VRAM; memory saver caps this at 64.", "scope": "session", "session_option": "decoder_tile_frames"},
-    {"name": "decoder_direct_output_conv", "type": "bool", "label": "Direct decoder output convolution", "default": false, "info": "Requires CUDA and decoder.impl=ggml in the execution plan. Uses slightly more VRAM for faster decoding.", "scope": "session", "session_option": "decoder_direct_output_conv"},
-    {"name": "llm_weight_type", "type": "choice", "label": "Language-model weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "llm_weight_type"},
-    {"name": "dit_weight_type", "type": "choice", "label": "DiT weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "dit_weight_type"},
-    {"name": "text_encoder_weight_type", "type": "choice", "label": "Text-encoder weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "text_encoder_weight_type"},
-    {"name": "vae_weight_type", "type": "choice", "label": "Waveform decoder weights", "default": "native", "choices": ["native", "f16", "f32"], "info": "F32 requires decoder.impl=ggml. cuDNN and ANE require F16. Reload after changing.", "scope": "session", "session_option": "vae_weight_type"},
-    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "default": "{}", "info": "text_encoder.backend may be cpu or the model backend. decoder.impl is ggml, cudnn (CUDA with compiled cuDNN support), or ane (Metal with compiled ANE support). CUDA automatically uses cuDNN when available. Reload after changing.", "scope": "session", "session_option": "exec_plan"}
+    {"name": "mem_saver", "type": "choice", "label": "Memory saver", "choices": ["off", "balanced", "aggressive"], "default": "off", "info": "Balanced uses CPU text encoding and smaller VAE tiles. Aggressive also releases the language model before offline rendering, delaying first audio.", "scope": "session", "session_option": "ace_music.mem_saver"},
+    {"name": "vae_tile_frames", "type": "number", "label": "VAE tile frames", "default": 128, "minimum": 33, "maximum": 128, "step": 1, "precision": 0, "info": "Includes 32 frames of context. Smaller tiles reduce VRAM; memory saver caps this at 64.", "scope": "session", "session_option": "ace_music.vae_tile_frames"},
+    {"name": "vae_direct_output_conv", "type": "bool", "label": "Direct VAE output convolution", "default": false, "info": "Requires CUDA and vae.impl=ggml in the execution plan. Uses slightly more VRAM for faster decoding.", "scope": "session", "session_option": "ace_music.vae_direct_output_conv"},
+    {"name": "llm_weight_type", "type": "choice", "label": "Language-model weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.llm_weight_type"},
+    {"name": "dit_weight_type", "type": "choice", "label": "DiT weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.dit_weight_type"},
+    {"name": "text_encoder_weight_type", "type": "choice", "label": "Text-encoder weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.text_encoder_weight_type"},
+    {"name": "vae_weight_type", "type": "choice", "label": "Waveform decoder weights", "default": "native", "choices": ["native", "f16", "f32"], "info": "F32 requires vae.impl=ggml. cuDNN and ANE require F16. Reload after changing.", "scope": "session", "session_option": "ace_music.vae_weight_type"},
+    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "default": "{}", "info": "text_encoder.backend may be cpu or the model backend. vae.impl is ggml, cudnn (CUDA with compiled cuDNN support), or ane (Metal with compiled ANE support). CUDA automatically uses cuDNN when available. Reload after changing.", "scope": "session", "session_option": "ace_music.exec_plan"}
   ],
 
   "ace_step": [

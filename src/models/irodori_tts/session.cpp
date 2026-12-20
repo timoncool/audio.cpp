@@ -244,13 +244,18 @@ generation_options_from_request(const runtime::TaskRequest &request,
   return options;
 }
 
-// REGEX_REPLACE_MAP of Python's text_normalization.py, applied per character:
+// Single-character substitutions and REGEX_REPLACE_MAP from text_normalization.py:
 // symbols that are dropped (the class also holds U+E63E, a private-use
 // character between the double angle brackets and the circled digits),
 // dash-like characters that are dropped, and wave dashes that become the
 // long-vowel mark.
-std::optional<char32_t> python_regex_replacement(char32_t c) {
+std::optional<char32_t> normalized_character(char32_t c) {
   switch (c) {
+    case U'\uFF1F': return U'?';
+    case U'\uFF01': return U'!';
+    case U'\u2665': return U'\u2661';
+    case U'\u25CF': case U'\u25EF': case U'\u3007': return U'\u25CB';
+    case U'\u3000':
     case U';': case U'\u25BC': case U'\u2640': case U'\u2642':
     case U'\u300A': case U'\u300B': case U'\u226A': case U'\u226B':
     case U'\uE63E':
@@ -317,13 +322,6 @@ std::string normalize_text(std::string text) {
       {"\t", ""},
       {"[n]", ""},
       {"\\[n\\]", ""},
-      {"\xE3\x80\x80", ""},
-      {"\xEF\xBC\x9F", "?"},
-      {"\xEF\xBC\x81", "!"},
-      {"\xE2\x99\xA5", "\xE2\x99\xA1"},
-      {"\xE2\x97\x8F", "\xE2\x97\x8B"},
-      {"\xE2\x97\xAF", "\xE2\x97\x8B"},
-      {"\xE3\x80\x87", "\xE2\x97\x8B"},
   };
   for (const auto &[from, to] : substitutions) {
     text = engine::text::replace_all(std::move(text), from, to);
@@ -337,7 +335,7 @@ std::string normalize_text(std::string text) {
   }
   size_t retained = 0;
   for (const auto c : codepoints) {
-    if (const auto replacement = python_regex_replacement(c)) {
+    if (const auto replacement = normalized_character(c)) {
       codepoints[retained++] = *replacement;
     }
   }
@@ -1023,7 +1021,7 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
     }
     if (runtime::find_option(request.options, {"no_ref"}).has_value() &&
         out.no_ref) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS speaker embedding cannot be combined with no_ref=true");
     }
     if (!assets_->config.use_speaker_condition) {
@@ -1038,30 +1036,30 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
   if (const auto value = runtime::parse_finite_float_option(
           request.options, {"reference_duration_sec", "max_ref_sec"})) {
     if (*value < 0.0F) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS reference_duration_sec must be non-negative");
     }
     out.max_ref_sec = *value;
   }
   out.generation = generation_options_from_request(request, assets_->config);
   if (out.generation.duration_scale <= 0.0F) {
-    throw std::runtime_error("Irodori-TTS duration_scale must be positive");
+    throw runtime::InvalidRequestError("Irodori-TTS duration_scale must be positive");
   }
   if (out.generation.min_seconds <= 0.0F ||
       out.generation.max_seconds < out.generation.min_seconds) {
-    throw std::runtime_error("Irodori-TTS invalid duration bounds");
+    throw runtime::InvalidRequestError("Irodori-TTS invalid duration bounds");
   }
   out.generation.guidance_mode =
       engine::io::lowercase_ascii(engine::io::trim_ascii_whitespace(out.generation.guidance_mode));
   const std::string mode = out.generation.guidance_mode;
   if (assets_->config.impl->validate_rf_guidance &&
       mode != "independent" && mode != "joint" && mode != "alternating") {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_mode must be independent, joint, or alternating");
   }
   if (assets_->config.impl->validate_rf_guidance &&
       out.generation.guidance_min_t > out.generation.guidance_max_t) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_min_t must be <= guidance_max_t");
   }
   return out;

@@ -1,3 +1,4 @@
+#include "test_cpu_threads.h"
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/assets/weight_adapter.h"
 #include "engine/framework/core/backend_weight_store.h"
@@ -441,7 +442,7 @@ void cpu_placement_precedence(core::ExecutionContext & execution, const assets::
     std::unique_ptr<core::ExecutionContext> auxiliary;
     auto * host = &execution;
     if (!core::is_host_backend(execution.backend())) {
-        core::BackendConfig config; config.threads = 8;
+        core::BackendConfig config; config.threads = engine::test::cpu_threads(8);
         auxiliary = std::make_unique<core::ExecutionContext>(config); host = auxiliary.get();
     }
     moe::PolicyConfig selection;
@@ -628,7 +629,7 @@ int main(int argc, char ** argv) {
     const auto start = std::chrono::steady_clock::now();
     try {
         engine::debug::configure_logging({true, std::nullopt});
-        core::BackendConfig config; config.threads = 8;
+        core::BackendConfig config; config.threads = engine::test::cpu_threads(8);
         if (argc > 1 && std::string(argv[1]) == "cuda") config.type = core::BackendType::Cuda;
         if (argc > 1 && std::string(argv[1]) == "vulkan") config.type = core::BackendType::Vulkan;
         if (argc > 1 && std::string(argv[1]) == "metal") config.type = core::BackendType::Metal;
@@ -666,6 +667,32 @@ int main(int argc, char ** argv) {
                 check_host_bank_failures(path, execution, names, reference, pinned);
             }
             cache_assignment_order(execution, *source);
+            {
+                detail::ExpertStorage store(path, false, 1, execution.backend(), moe::prepare_policy({}).eviction, 3);
+                const auto group = store.add_group(names, execution.backend(), 2);
+                store.stage(group, {0, 1});
+                store.stage(group, {2, 3});
+                store.stage_host(group, {3});
+                store.stage(group, {2, 4});
+                store.stage(group, {3, 4});
+                const auto stats = store.statistics();
+                require(stats.host_hits == 2 && stats.host_misses == 5 && stats.host_evictions == 2 &&
+                    stats.bytes_read == 5 * store.expert_bytes(group), "host cache reuse or eviction mismatch");
+                store.invalidate_cache();
+                store.stage(group, {3, 4});
+                require(store.statistics().host_misses == 7, "host cache survived explicit invalidation");
+            }
+            moe::EngineConfig bounded;
+            bounded.residency = moe::Residency::Staged;
+            bounded.host_cache_slots = bounded.cache_slots = 4;
+            compare(execution, *source, bounded, 1, false);
+            compare(execution, *source, bounded, 7, true);
+            if (!core::is_host_backend(execution.backend())) {
+                bounded.policies.placement = {"placement_cpu_share", {{"share", "0.5"}}};
+                compare(execution, *source, bounded, 7, false);
+                bounded.policies.placement.parameters["share"] = "1";
+                compare(execution, *source, bounded, 7, true);
+            }
             if (type == assets::TensorStorageType::F32) policy_observations(execution, *source);
             for (bool staged : {false, true}) for (bool cpu_layer : {false, true}) {
                 moe::EngineConfig mode;

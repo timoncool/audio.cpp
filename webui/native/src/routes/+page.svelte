@@ -408,6 +408,7 @@
     haas_asr: 'Haas Japanese ASR', fluid_speech: 'Fluid Speech Pro', lfm_d1_omni: 'd1-Omni audio decisions',
     nemotron_transcribe: 'Nemotron 3.5 Transcribe', phonon2_asr: 'Phonon-2 ASR',
     voxmel_tts: 'VoxMel', tiny_voca: 'tiny-voca', soulx_singer: 'SoulX-Singer', rosvot: 'ROSVOT',
+    beat_this: 'Beat This!',
     ditto: 'DITTO', talkinghead: 'TalkingHead', kale_tts: 'Kale-TTS',
     kitten_tts: 'KittenTTS', gradium_phonon: 'Gradium Phonon', pocket_tts: 'PocketTTS',
     m5_tts: 'M5-TTS', pocket_tts_small: 'PocketTTS Small', underdog_bark3: 'Underdog Bark 3',
@@ -1640,7 +1641,8 @@
 
   async function stagedPath(file: File | null): Promise<string | undefined> {
     if (!file) return undefined;
-    const targetSampleRate = selected.family === 'rosvot' ? 24000 : selected.task === 'sep' || selected.family === 'apollo'
+    const targetSampleRate = selected.family === 'beat_this' ? 22050
+      : selected.family === 'rosvot' ? 24000 : selected.task === 'sep' || selected.family === 'apollo'
       ? 44100
       : ['asr', 'vad', 'diar', 'align', 'midi', 'wake', 'cls'].includes(selected.task) ? 16000 : undefined;
     const wav = await browserDecodeToWav(file, targetSampleRate);
@@ -2282,7 +2284,7 @@
         await playback.begin();
         for (const audio of pending) {
           if (generation !== playbackGeneration) return;
-          await playback.push(audio);
+          await playback.push(audio, true);
           if (generation !== playbackGeneration) return;
           streamedAudioPlayed = true;
         }
@@ -2317,7 +2319,7 @@
         }
         try {
           await livePlaybackStart;
-          await playback.push(base64Bytes(audio).buffer);
+          await playback.push(base64Bytes(audio).buffer, true);
           streamedAudioPlayed = true;
         }
         catch (error) {
@@ -2490,7 +2492,7 @@
           if (voiceRef) body.voice_ref = voiceRef;
           else if (quickStartVoice) body.voice = demoVoiceSources[quickStartVoice] || quickStartVoice;
           else if (selected.default_voice) body.voice = selected.default_voice;
-          if (referenceText.trim() && supportsRequestOption(selected, 'reference_text')) {
+          if (needsVoice && referenceText.trim() && supportsRequestOption(selected, 'reference_text')) {
             body.reference_text = referenceText;
           }
           if (selected.task === 'vdes' && instructions.trim()) {

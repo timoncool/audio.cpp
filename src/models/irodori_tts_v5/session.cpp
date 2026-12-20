@@ -11,13 +11,13 @@
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
-#include "engine/framework/sampling/torch_cpu_random.h"
 #include "engine/framework/sampling/torch_random.h"
 #include "engine/framework/text/chunking.h"
 #include "engine/framework/tokenizers/hf_unigram.h"
 #include "engine/models/irodori_tts_v5/condition_encoder.h"
 #include "engine/models/irodori_tts_v5/dit.h"
 #include "engine/models/irodori_tts_v5/duration.h"
+#include "engine/models/irodori_tts_v5/lora.h"
 #include "engine/models/irodori_tts_v5/schedule.h"
 #include "engine/models/irodori_tts_v5/text.h"
 
@@ -248,16 +248,6 @@ int64_t find_flattening_point(const std::vector<float> & latent, int64_t frames,
         }
     }
     return frames;
-}
-
-// The initial latent. The Python runtime draws it with a generator on the
-// model device, so the values follow the backend: torch's CPU generator on the
-// CPU, the framework's reproduction of the torch CUDA generator otherwise.
-std::vector<float> initial_noise(size_t count, uint32_t seed, core::BackendType backend_type) {
-    if (backend_type == core::BackendType::Cpu) {
-        return sampling::generate_torch_cpu_randn(count, seed);
-    }
-    return sampling::generate_torch_cuda_randn(count, seed, sampling::TorchRandnPrecision::Float32);
 }
 
 // Everything of a request that is settled before any model work.
@@ -740,7 +730,7 @@ private:
         sample_request.t_schedule_mode = plan.t_schedule_mode;
         sample_request.sway_coeff = plan.sway_coeff;
         sample_request.initial_noise =
-            initial_noise(static_cast<size_t>(length.frames * latent_dim), plan.seed, backend_type_);
+            sampling::generate_torch_randn(static_cast<size_t>(length.frames * latent_dim), plan.seed, backend_type_);
         IrodoriV5SampleTiming timing;
         const auto latent = sampler_->sample(sample_request, &timing);
         const double sample_ms = debug::elapsed_ms(sample_start);
@@ -834,7 +824,9 @@ IrodoriV5Session::IrodoriV5Session(runtime::TaskSpec task, runtime::SessionOptio
         task_.task != runtime::VoiceTaskKind::VoiceDesign) {
         throw std::runtime_error("Irodori-TTS v5 supports only TTS, voice-cloning, and voice-design tasks");
     }
-    impl_ = std::make_unique<Impl>(this->options(), require_assets(std::move(assets)), execution_context());
+    impl_ = std::make_unique<Impl>(
+        this->options(), apply_irodori_tts_v5_lora(require_assets(std::move(assets)), this->options().options),
+        execution_context());
 }
 
 IrodoriV5Session::~IrodoriV5Session() = default;

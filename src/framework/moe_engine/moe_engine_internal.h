@@ -22,21 +22,12 @@ ggml_tensor * combine(core::ModuleBuildContext &, ggml_tensor *, ggml_tensor *);
 
 class ExpertStorage {
 public:
-    struct Statistics {
-        uint64_t bytes_read = 0;
-        uint64_t expert_loads = 0;
-        uint64_t cache_hits = 0;
-        size_t buffer_bytes = 0;
-        size_t host_buffer_bytes = 0;
-        double read_ms = 0;
-        double upload_ms = 0;
-        double stage_ms = 0;
-    };
+    using Statistics = ExpertStatistics;
 
     // Borrow the pinned host-bank provider while groups are registered.
     ExpertStorage(const std::filesystem::path & gguf_path, bool pin_experts,
         size_t read_threads, ggml_backend_t host_buffer_backend,
-        std::function<std::unique_ptr<EvictionPolicy>(size_t)> eviction);
+        std::function<std::unique_ptr<EvictionPolicy>(size_t)> eviction, int64_t host_slots = 0);
     ~ExpertStorage();
     ExpertStorage(const ExpertStorage &) = delete;
     ExpertStorage & operator=(const ExpertStorage &) = delete;
@@ -50,11 +41,19 @@ public:
     // Borrow native host weights without copying or expanding the expert bank.
     // The returned tensor and its mapped/pinned storage live with this store.
     core::TensorValue host_tensor(size_t group, const ggml_tensor * device_tensor);
+    // All CPU reads from these slots must finish before the next staging operation.
+    size_t host_capacity() const noexcept;
+    const std::vector<int32_t> & stage_host(size_t group, const std::vector<int32_t> & experts);
     // Residency inspection does not change eviction order or choose execution.
     const std::vector<int32_t> & cached_experts(size_t group) const;
     uint64_t cache_epoch() const;
     // Stage one bounded group and return cache-slot IDs in the caller's order.
     const std::vector<int32_t> & stage(size_t group, const std::vector<int32_t> & expert_ids);
+    // Pinned experts only: post uploads of expert_ids[i] into slot base + i on `copy` without waiting. Synchronize
+    // `copy`, then call finish_range before the next staging call on this group; until then those slots read as empty.
+    void stage_range(size_t group, const std::vector<int32_t> & expert_ids, size_t base, ggml_backend_t copy);
+    void finish_range(size_t group);
+    bool pinned() const noexcept;
     size_t expert_bytes(size_t group) const;
     void accessed(size_t group, int32_t expert, size_t assignments);
     void event(size_t group, const PolicyNotification &);
@@ -129,6 +128,7 @@ struct ProgramShape {
     ggml_type scatter_index_type = GGML_TYPE_I64;
     // Zero uses hidden_size. Separate width supports padded expert inputs.
     int64_t input_size = 0;
+    bool overlap_prefill = true;  // EngineConfig::overlap_prefill
 };
 
 // Session-owned staged expert execution. Routing and surrounding backbone graphs

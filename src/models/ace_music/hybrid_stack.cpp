@@ -48,9 +48,10 @@ public:
 
     Impl(core::ExecutionContext & execution, const assets::TensorSource & source,
          modules::Qwen35DecoderConfig c, const std::string & prefix,
-         const std::string & norm_name, StackKind k, assets::TensorStorageType storage)
+         const std::string & norm_name, StackKind k, assets::TensorStorageType storage, bool packed_projections, bool stage_release)
         : config(std::move(c)), kind(k),
-          store(execution.backend(), execution.backend_type(), "ace_music." + prefix + ".weights", 8 * 1024 * 1024),
+          store(execution.backend(), execution.backend_type(), "ace_music." + prefix + ".weights", 8 * 1024 * 1024, nullptr,
+                stage_release ? core::BackendWeightStore::UploadRetention::Retain : core::BackendWeightStore::UploadRetention::Discard),
           delta_net({config.hidden_size, config.linear_key_head_dim, config.linear_num_key_heads,
                      config.linear_value_head_dim, config.linear_num_value_heads,
                      config.linear_conv_kernel_dim, config.rms_norm_eps}),
@@ -75,8 +76,14 @@ public:
             LayerWeights w;
             w.input_norm = norm(p + ".input_layernorm", config.hidden_size);
             w.post_norm = norm(p + ".post_attention_layernorm", config.hidden_size);
-            w.feed_forward.gate_proj = linear(p + ".mlp.gate_proj", config.intermediate_size, config.hidden_size);
-            w.feed_forward.up_proj = linear(p + ".mlp.up_proj", config.intermediate_size, config.hidden_size);
+            if (packed_projections) {
+                w.feed_forward.up_gate_proj = {store.load_tensor(source, {
+                    {p + ".mlp.up_proj.weight", {config.intermediate_size, config.hidden_size}},
+                    {p + ".mlp.gate_proj.weight", {config.intermediate_size, config.hidden_size}}}, storage), std::nullopt};
+            } else {
+                w.feed_forward.gate_proj = linear(p + ".mlp.gate_proj", config.intermediate_size, config.hidden_size);
+                w.feed_forward.up_proj = linear(p + ".mlp.up_proj", config.intermediate_size, config.hidden_size);
+            }
             w.feed_forward.down_proj = linear(p + ".mlp.down_proj", config.hidden_size, config.intermediate_size);
             if ((i + 1) % config.full_attention_interval == 0) {
                 const auto a = p + ".self_attn";
@@ -91,10 +98,18 @@ public:
             } else {
                 const auto a = p + ".linear_attn";
                 modules::GatedDeltaNetWeights delta;
-                delta.in_proj_qkv = linear(a + ".in_proj_qkv", channels, config.hidden_size);
-                delta.in_proj_z = linear(a + ".in_proj_z", values, config.hidden_size);
-                delta.in_proj_a = linear(a + ".in_proj_a", config.linear_num_value_heads, config.hidden_size);
-                delta.in_proj_b = linear(a + ".in_proj_b", config.linear_num_value_heads, config.hidden_size);
+                if (packed_projections) {
+                    delta.in_proj = {store.load_tensor(source, {
+                        {a + ".in_proj_qkv.weight", {channels, config.hidden_size}},
+                        {a + ".in_proj_z.weight", {values, config.hidden_size}},
+                        {a + ".in_proj_a.weight", {config.linear_num_value_heads, config.hidden_size}},
+                        {a + ".in_proj_b.weight", {config.linear_num_value_heads, config.hidden_size}}}, storage), std::nullopt};
+                } else {
+                    delta.in_proj_qkv = linear(a + ".in_proj_qkv", channels, config.hidden_size);
+                    delta.in_proj_z = linear(a + ".in_proj_z", values, config.hidden_size);
+                    delta.in_proj_a = linear(a + ".in_proj_a", config.linear_num_value_heads, config.hidden_size);
+                    delta.in_proj_b = linear(a + ".in_proj_b", config.linear_num_value_heads, config.hidden_size);
+                }
                 delta.out_proj = linear(a + ".out_proj", config.hidden_size, values);
                 delta.conv_weight = store.load_tensor(source, a + ".conv1d.weight", assets::TensorStorageType::F32,
                                                        {channels, 1, config.linear_conv_kernel_dim});
@@ -129,7 +144,7 @@ public:
 
     TensorValue heads(core::ModuleBuildContext & ctx, TensorValue x, int64_t count, int64_t width) {
         return core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, x),
-                                    TensorShape::from_dims({1, x.shape.dims[1], count, width}));
+                                    TensorShape::from_dims({x.shape.dims[0], x.shape.dims[1], count, width}));
     }
 
     TensorValue rope(core::ModuleBuildContext & ctx, const TensorValue & x, const TensorValue & positions) {
@@ -200,14 +215,28 @@ public:
             query = rope(ctx, norm(ctx, query, full.query_norm), positions);
             key = rope(ctx, norm(ctx, key, full.key_norm), positions);
             if (state.key.valid()) {
-                result.state.key = modules::FastKVSetRowsModule().build_block(ctx, state.key, key, indices);
-                result.state.value = modules::FastKVSetRowsModule().build_block(ctx, state.value, value, indices);
+                const auto update = [&](const TensorValue & cache, const TensorValue & rows) {
+                    const auto batch = cache.shape.dims[0];
+                    modules::FastKVSetRowsModule scatter;
+                    if (batch == 1)
+                        return scatter.build_block(ctx, cache, rows, indices);
+                    if (steps == 1)
+                        return scatter.build(ctx, cache, rows, indices);
+                    // The block scatter accepts a single sequence. Indices include each lane's cache offset.
+                    const auto flat = [&](TensorValue x) {
+                        return core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, x),
+                            TensorShape::from_dims({1, batch * x.shape.dims[1], config.kv_heads, config.head_dim}));
+                    };
+                    return core::reshape_tensor(ctx, scatter.build_block(ctx, flat(cache), flat(rows), indices), cache.shape);
+                };
+                result.state.key = update(state.key, key);
+                result.state.value = update(state.value, value);
                 key = result.state.key;
                 value = result.state.value;
             }
             mixed = attend(ctx, query, key, value, mask, kind == StackKind::Causal && !state.key.valid());
             mixed = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, mixed),
-                                          TensorShape::from_dims({1, steps, config.heads * config.head_dim}));
+                                          TensorShape::from_dims({input.shape.dims[0], steps, config.heads * config.head_dim}));
             gate = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, gate), mixed.shape);
             mixed = modules::MulModule().build(ctx, mixed, modules::SigmoidModule().build(ctx, gate));
             mixed = project(ctx, mixed, full.output);
@@ -252,9 +281,11 @@ public:
 
 HybridStack::HybridStack(core::ExecutionContext & execution, const assets::TensorSource & source,
                          modules::Qwen35DecoderConfig config, std::string prefix,
-                         std::string final_norm, StackKind kind, assets::TensorStorageType storage)
-    : impl_(std::make_unique<Impl>(execution, source, std::move(config), prefix, final_norm, kind, storage)) {}
+                         std::string final_norm, StackKind kind, assets::TensorStorageType storage, bool packed_projections, bool stage_release)
+    : impl_(std::make_unique<Impl>(execution, source, std::move(config), prefix, final_norm, kind, storage, packed_projections, stage_release)) {}
 HybridStack::~HybridStack() = default;
+void HybridStack::release_weights() { impl_->store.release_buffer(); }
+void HybridStack::restore_weights() { if (!impl_->store.uploaded()) impl_->store.upload(); }
 LayerOutput HybridStack::layer(core::ModuleBuildContext & ctx, int64_t physical_layer,
     const TensorValue & hidden, const TensorValue & positions, const TensorValue & mask,
     const LayerState & state, const TensorValue & indices, const TensorValue & reversed_rows, int64_t audio_start) {

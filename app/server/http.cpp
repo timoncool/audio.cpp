@@ -80,8 +80,12 @@ const char * status_text(int status) noexcept {
         return "Not Found";
     case 405:
         return "Method Not Allowed";
+    case 408:
+        return "Request Timeout";
     case 413:
         return "Payload Too Large";
+    case 431:
+        return "Request Header Fields Too Large";
     case 500:
         return "Internal Server Error";
     case 503:
@@ -250,6 +254,12 @@ bool wants_incremental_body(const HttpRequest & request) {
 // stalls, never stops, or names an enormous chunk therefore cannot pin the model
 // indefinitely or exhaust the host. The values come from `LiveIngestLimits`
 // (app/server/http.h), which the handler resolves per request.
+struct HttpClientError final : std::runtime_error {
+    int status;
+    HttpClientError(int code, const std::string & message)
+        : std::runtime_error(message), status(code) {}
+};
+
 class ChunkedSocketStreambuf final : public std::streambuf {
 public:
     ChunkedSocketStreambuf(SocketHandle socket, std::string prefetched, LiveIngestLimits limits)
@@ -317,7 +327,7 @@ private:
 
     void require_within_body_cap() const {
         if (limits_.max_body_bytes > 0 && received_bytes_ > limits_.max_body_bytes) {
-            throw std::runtime_error("live request body exceeded its maximum size");
+            throw HttpClientError(413, "live request body exceeded its maximum size");
         }
     }
 
@@ -334,7 +344,7 @@ private:
                                  std::chrono::steady_clock::now() - started_)
                                  .count();
         if (elapsed >= limits_.total_timeout_ms) {
-            throw std::runtime_error("live request body exceeded its total deadline");
+            throw HttpClientError(408, "live request body exceeded its total deadline");
         }
     }
 
@@ -348,7 +358,7 @@ private:
             // end because that expired rather than because the peer went quiet. Report
             // which one it was instead of always blaming the idle timeout.
             require_within_deadline();
-            throw std::runtime_error("live request body stalled: no data within the idle timeout");
+            throw HttpClientError(408, "live request body stalled: no data within the idle timeout");
         }
         std::array<char, 8192> buffer{};
 #ifdef _WIN32
@@ -388,14 +398,14 @@ private:
                 // the line well past the cap, which would otherwise be accepted and
                 // make the stated bound roughly double what it claims.
                 if (eol - pending_pos_ > kMaxLineBytes) {
-                    throw std::runtime_error("chunked request body: oversized chunk header");
+                    throw HttpClientError(400, "chunked request body: oversized chunk header");
                 }
                 line = pending_.substr(pending_pos_, eol - pending_pos_);
                 pending_pos_ = eol + 2;
                 return true;
             }
             if (pending_.size() - pending_pos_ > kMaxLineBytes) {
-                throw std::runtime_error("chunked request body: oversized chunk header");
+                throw HttpClientError(400, "chunked request body: oversized chunk header");
             }
             if (!receive_more()) {
                 return false;
@@ -427,7 +437,7 @@ private:
         // "ffffffffffffffff" would otherwise yield SIZE_MAX, whose `size + 2` wraps to
         // 1 and slips past the availability check into invalid iterator arithmetic.
         if (header.empty()) {
-            throw std::runtime_error("chunked request body: empty chunk size");
+            throw HttpClientError(400, "chunked request body: empty chunk size");
         }
         // Unlike the other bounds, a per-chunk cap cannot be disabled: the chunk is
         // materialized in memory, so "unbounded" is not implementable. 0 falls back
@@ -444,7 +454,8 @@ private:
             } else if (digit >= 'A' && digit <= 'F') {
                 value = digit - 'A' + 10;
             } else {
-                throw std::runtime_error(
+                throw HttpClientError(
+                    400,
                     "chunked request body: invalid chunk size \"" + header + "\"");
             }
             // Checked in two steps, each on operands already known to be in range.
@@ -453,12 +464,12 @@ private:
             // quotient and is accepted — which is the same class of bug this
             // hand-rolled parse exists to prevent.
             if (size > chunk_cap / 16) {
-                throw std::runtime_error("chunked request body: chunk size exceeds the maximum");
+                throw HttpClientError(413, "chunked request body: chunk size exceeds the maximum");
             }
             size *= 16;
             // size <= (cap / 16) * 16 <= cap here, so the subtraction cannot wrap.
             if (static_cast<size_t>(value) > chunk_cap - size) {
-                throw std::runtime_error("chunked request body: chunk size exceeds the maximum");
+                throw HttpClientError(413, "chunked request body: chunk size exceeds the maximum");
             }
             size += static_cast<size_t>(value);
         }
@@ -479,7 +490,7 @@ private:
                 }
                 trailer_bytes += trailer.size();
                 if (trailer_bytes > 8192) {
-                    throw std::runtime_error("chunked request body: trailer section too large");
+                    throw HttpClientError(400, "chunked request body: trailer section too large");
                 }
             }
             return false;
@@ -490,7 +501,7 @@ private:
         // The two bytes after chunk data must be CRLF; accepting anything else lets a
         // desynchronised sender's payload be silently reinterpreted as framing.
         if (pending_.compare(pending_pos_ + size, 2, "\r\n") != 0) {
-            throw std::runtime_error("chunked request body: chunk data not terminated by CRLF");
+            throw HttpClientError(400, "chunked request body: chunk data not terminated by CRLF");
         }
         // Dropped before the assign, which may reallocate and free what the get area
         // still points at. publish_window() can throw on the deadline before it calls
@@ -539,10 +550,6 @@ private:
     bool finished_ = false;
 };
 
-struct HttpBadRequestError final : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 // `leftover` receives any body bytes that arrived alongside the headers, but only
 // for a chunked body — that case returns with the socket deliberately undrained
 // so the handler can consume the rest as it is sent.
@@ -572,7 +579,7 @@ HttpRequest read_http_request(
         data.append(buffer.data(), static_cast<size_t>(received));
         header_end = data.find("\r\n\r\n", search_from);
         if (data.size() > 1024 * 1024 && header_end == std::string::npos) {
-            throw std::runtime_error("HTTP headers exceed 1 MiB");
+            throw HttpClientError(431, "HTTP headers exceed 1 MiB");
         }
     }
 
@@ -580,7 +587,7 @@ HttpRequest read_http_request(
     HttpRequest request;
     std::string line;
     if (!std::getline(header_stream, line)) {
-        throw std::runtime_error("empty HTTP request");
+        throw HttpClientError(400, "empty HTTP request");
     }
     if (!line.empty() && line.back() == '\r') {
         line.pop_back();
@@ -588,7 +595,7 @@ HttpRequest read_http_request(
     std::istringstream request_line(line);
     request_line >> request.method >> request.path;
     if (request.method.empty() || request.path.empty()) {
-        throw std::runtime_error("invalid HTTP request line");
+        throw HttpClientError(400, "invalid HTTP request line");
     }
     const auto query = request.path.find('?');
     if (query != std::string::npos) {
@@ -626,7 +633,7 @@ HttpRequest read_http_request(
         if (name == "content-length") {
             const auto existing = request.headers.find(name);
             if (existing != request.headers.end() && existing->second != value) {
-                throw HttpBadRequestError("conflicting Content-Length headers");
+                throw HttpClientError(400, "conflicting Content-Length headers");
             }
             request.headers[name] = value;
             continue;
@@ -693,14 +700,15 @@ HttpRequest read_http_request(
         const auto * last = raw.data() + raw.size();
         const auto [ptr, ec] = std::from_chars(first, last, parsed);
         if (ec != std::errc{} || ptr != last) {
-            throw std::runtime_error("invalid Content-Length header");
+            throw HttpClientError(400, "invalid Content-Length header");
         }
         if (parsed > max_request_body_bytes) {
-            throw std::runtime_error(
+            throw HttpClientError(
+                413,
                 "request body exceeds the maximum of " + std::to_string(max_request_body_bytes) + " bytes");
         }
         if (parsed > std::numeric_limits<size_t>::max()) {
-            throw std::runtime_error("request body exceeds the maximum addressable size");
+            throw HttpClientError(413, "request body exceeds the maximum addressable size");
         }
         content_length = static_cast<size_t>(parsed);
     }
@@ -872,12 +880,13 @@ void handle_client(const UniqueSocket & socket, IHttpHandler & handler, uint64_t
         } else {
             send_response(socket.get(), response);
         }
-    } catch (const HttpBadRequestError & ex) {
+    } catch (const HttpClientError & ex) {
         if (engine::debug::log_enabled()) {
-            engine::debug::log_message(std::string("[SERVER_HTTP_DEBUG] http.bad_request ") + ex.what());
+            engine::debug::log_message(
+                "[SERVER_HTTP_DEBUG] http.client_error status=" + std::to_string(ex.status) + " " + ex.what());
         }
         try {
-            send_response(socket.get(), error_response(400, ex.what(), "invalid_request_error"));
+            send_response(socket.get(), error_response(ex.status, ex.what(), "invalid_request_error"));
         } catch (const std::exception & send_error) {
             std::cerr << "audiocpp_server failed to send error response: " << send_error.what() << "\n";
         }

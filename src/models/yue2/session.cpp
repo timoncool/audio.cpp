@@ -142,7 +142,11 @@ std::filesystem::path resolve_component_gguf_path(
     if (relative.is_absolute()) {
         throw std::runtime_error(std::string(option_name) + " must be relative to the Yue2 model root");
     }
-    const auto path = assets.model_root / relative;
+    // Standalone packages extract sidecars to a temporary directory. Resolve
+    // external decoder packages beside the original GGUF instead.
+    const auto root = assets.vae_weights && option_name == "yue2.vae_gguf"
+        ? assets.vae_weights->source_path().parent_path() : assets.model_root;
+    const auto path = root / relative;
     if (!engine::io::is_existing_file(path)) {
         throw std::runtime_error(std::string(option_name) + " file does not exist: " + path.string());
     }
@@ -168,7 +172,10 @@ void validate_component_anchors(const Yue2Assets & assets) {
         {assets.config.model.attention_heads * assets.config.model.head_dim, assets.config.model.hidden_size});
     assets::require_tensor_shape(source, "vae2llm.weight", {assets.config.model.hidden_size, assets.config.model.latent_dim});
     assets::require_tensor_shape(source, "llm2vae.weight", {assets.config.model.latent_dim, assets.config.model.hidden_size});
-    if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
+    if (assets.config.vae.use_u1) {
+        assets::require_tensor_shape(*assets.vae_weights, "upscaler.inp.weight", {384, 64, 3});
+        assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 128, 13});
+    } else if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 64, 7});
     } else {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight_g", {2048, 1, 1});
@@ -269,6 +276,8 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"guidance_scale", "float", "Semantic classifier-free guidance scale. Default follows the upstream route defaults. Omitted defaults to 1.01 with cot=off, otherwise 1.0.", false, std::nullopt, "0", "20"},
         {"lyrics_guidance_scale", "float", "Separate lyrics guidance; omitted or equal to guidance_scale keeps single guidance.", false, std::nullopt, "0", "20"},
         {"num_inference_steps", "int", "NAR midpoint ODE steps. Default: 8.", false, "8", "1"},
+        {"semantic_codes", "string", "Complete JSON array of semantic codec indices to render."},
+        {"semantic_codes_file", "string", "Path to a complete JSON array of semantic codec indices."},
         {"semantic_prefix", "string", "JSON array of semantic codec indices to force as the start of the music stream."},
         {"semantic_prefix_file", "string", "Path to a JSON array of semantic codec indices to force as the start of the music stream."},
         {"nar_noise_file", "string", "Path to a raw float32 noise file for NAR generation, shaped [frames,64]."},

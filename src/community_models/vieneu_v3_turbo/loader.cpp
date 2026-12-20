@@ -13,18 +13,6 @@
 namespace engine::models::vieneu_v3_turbo {
 namespace {
 
-std::vector<std::string> supported_languages(const VieNeuTTSConfig & config) {
-    std::vector<std::string> languages;
-    languages.reserve(config.talker.codec_language_id.size() + 1);
-    languages.push_back("Auto");
-    for (const auto & [language, id] : config.talker.codec_language_id) {
-        (void) id;
-        languages.push_back(language);
-    }
-    std::sort(languages.begin() + 1, languages.end());
-    return languages;
-}
-
 runtime::ModelMetadata metadata(const VieNeuTTSAssets & assets) {
     runtime::ModelMetadata out;
     out.family = kFamily;
@@ -41,7 +29,7 @@ runtime::CapabilitySet capabilities(const VieNeuTTSAssets & assets) {
         };
         out.supports_speaker_reference = true;
     }
-    out.languages = supported_languages(assets.config);
+    out.languages = {"Auto", "en", "vi"};
     return out;
 }
 

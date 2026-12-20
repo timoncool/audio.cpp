@@ -11,6 +11,7 @@
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/text/espeak_phonemizer.h"
+#include "engine/framework/text/preparation.h"
 #include "engine/framework/audio/conversion.h"
 
 #include "ggml-alloc.h"
@@ -29,7 +30,6 @@
 #include <random>
 #include <thread>
 #include <unordered_map>
-#include <cctype>
 
 namespace engine::models::zipvoice {
 namespace {
@@ -158,7 +158,7 @@ std::vector<float> zipvoice_logmel(const std::vector<float> & wav) {
 }
 
 std::vector<float> zipvoice_vocos_decode(const std::string & path, const std::vector<float> & mel) {
-    const auto free_backend = [](ggml_backend_t b) { ggml_backend_free(b); };
+    const auto free_backend = [](ggml_backend_t b) { core::free_backend(b); };
     std::unique_ptr<ggml_backend, decltype(free_backend)> backend(
         core::init_backend({core::BackendType::Cpu, 0, 4}), free_backend);
     modules::VocosVocoder vocos(path, backend.get(), 4);
@@ -197,7 +197,7 @@ struct LoadedModel {
         fm_graphs.clear();
         weights = {};
         if (owns_backend) {
-            ggml_backend_free(backend);
+            core::free_backend(backend);
         }
     }
 };
@@ -902,12 +902,11 @@ ZipVoiceSynthesisResult zipvoice_synthesize(
             EmiliaTokenizer::TablePaths tables;
             tables.chars = sidecars.path("zh_chars", dir, "zh_chars.tsv");
             tables.phrases = sidecars.path("zh_phrases", dir, "zh_phrases.tsv");
-            tables.syllables = sidecars.path("zh_syllables", dir, "zh_syllables.tsv");
             tables.jieba_dict = sidecars.path("zh_jieba_dict", dir, "zh_jieba_dict.txt");
             tables.hmm_model = sidecars.path("zh_hmm_model", dir, "zh_hmm_model.txt");
             const std::vector<std::string> key{
                 sidecars.path("tokens", dir, "tokens.txt").string(),
-                tables.chars.string(), tables.phrases.string(), tables.syllables.string(),
+                tables.chars.string(), tables.phrases.string(),
                 tables.jieba_dict.string(), tables.hmm_model.string(),
                 request.espeak_library_path, request.espeak_data_path, request.lang};
             if (!model.tokenizers.find(key)) {
@@ -924,21 +923,10 @@ ZipVoiceSynthesisResult zipvoice_synthesize(
             if (emilia) {
                 return emilia->encode(text);
             }
-            std::string phones = text;
-            if (phonemizer) {
-                phones.clear();
-                size_t start = 0;
-                for (size_t i = 0; i <= text.size(); ++i) {
-                    if (i != text.size() && std::string(";:,.!?\"").find(text[i]) == std::string::npos) continue;
-                    const auto segment = text.substr(start, i - start);
-                    if (!segment.empty()) {
-                        if (!phones.empty() && std::isspace(static_cast<unsigned char>(segment.front()))) phones += ' ';
-                        phones += phonemizer->phonemize(segment, 2);
-                    }
-                    if (i != text.size()) phones += text[i];
-                    start = i + 1;
-                }
-            }
+            audio::EspeakOptions options;
+            options.punctuation_mode = audio::EspeakPunctuation::RestoreClauseTerminators;
+            const auto phones = phonemizer ? text::normalization::normalize_unicode(
+                phonemizer->phonemize(text, options), text::normalization::UnicodeForm::NFD) : text;
             std::vector<int32_t> ids;
             for (const auto & ch : text::split_codepoints(phones)) {
                 if (const auto it = vocab.find(ch); it != vocab.end()) {

@@ -1,16 +1,16 @@
 #include "engine/models/chatterbox/text_tokenizer.h"
+#include "engine/framework/text/language.h"
 #include "engine/framework/text/codepoints.h"
 
-#include "engine/framework/text/transliteration/japanese_kanji.h"
+#include "engine/framework/text/pronunciation/japanese_kanji.h"
 #include "engine/framework/text/transliteration/korean_hangul.h"
 #include "engine/framework/io/json.h"
 #include "engine/framework/text/preparation.h"
 #include "unicode.h"
-#include "utf8proc.h"
+#include "engine/framework/text/text_normalization.h"
 #include "engine/framework/io/text.h"
 
 #include <algorithm>
-#include <cctype>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -212,22 +212,6 @@ std::string cangjie_convert(const CangjieTable & table, const std::string & text
     return out;
 }
 
-// Compatibility forms (half-width kana, full-width letters, CJK radicals and
-// compatibility ideographs) become the characters the dictionary is written
-// with, so that they are found there; the NFKD below still applies after.
-std::string normalize_nfkc(const std::string & text) {
-    utf8proc_uint8_t * output = nullptr;
-    const auto size = utf8proc_map(
-        reinterpret_cast<const utf8proc_uint8_t *>(text.data()),
-        static_cast<utf8proc_ssize_t>(text.size()), &output,
-        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_COMPAT));
-    const std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> normalized(output, &std::free);
-    if (size < 0) {
-        throw std::runtime_error(std::string("Chatterbox Japanese text normalization: ") + utf8proc_errmsg(size));
-    }
-    return std::string(reinterpret_cast<const char *>(normalized.get()), static_cast<size_t>(size));
-}
-
 bool has_kanji(const std::string & text) {
     for (const uint32_t cp : unicode_cpts_from_utf8(text)) {
         if (text::cjk_unified_ideographs_block.contains(cp)) {
@@ -235,12 +219,6 @@ bool has_kanji(const std::string & text) {
         }
     }
     return false;
-}
-
-const std::unordered_set<std::string> & supported_chatterbox_languages() {
-    static const std::vector<std::string> codes = supported_chatterbox_language_codes();
-    static const std::unordered_set<std::string> languages(codes.begin(), codes.end());
-    return languages;
 }
 
 std::vector<int32_t> encode_marked_text(
@@ -354,66 +332,25 @@ std::shared_ptr<const ChatterboxEnglishTokenizerModel> load_chatterbox_multiling
     return tokenizer;
 }
 
-std::string normalize_chatterbox_tts_text(const std::string & text) {
-    if (text.empty()) {
-        return "You need to add some text for me to talk.";
-    }
+std::string normalize_chatterbox_tts_text(const std::string & text, bool multilingual) {
+    namespace prep = engine::text::normalization;
+    if (text.empty()) return "You need to add some text for me to talk.";
 
-    std::string normalized = text;
-    if (!normalized.empty() && std::islower(static_cast<unsigned char>(normalized.front())) != 0) {
-        normalized.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(normalized.front())));
-    }
-
-    std::string compact;
-    compact.reserve(normalized.size());
-    bool previous_space = false;
-    for (char ch : normalized) {
-        if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
-            if (!previous_space) {
-                compact.push_back(' ');
-                previous_space = true;
-            }
-            continue;
-        }
-        compact.push_back(ch);
-        previous_space = false;
-    }
-    normalized = io::trim_ascii_whitespace(std::move(compact));
-
-    const std::vector<std::pair<std::string, std::string>> replacements = {
-        {"...", ", "},
-        {"…", ", "},
-        {":", ","},
-        {" - ", ", "},
-        {";", ", "},
-        {"—", "-"},
-        {"–", "-"},
-        {" ,", ","},
-        {"“", "\""},
-        {"”", "\""},
-        {"‘", "'"},
-        {"’", "'"},
+    auto normalized = prep::prepare_text(text, {prep::UnicodeForm::Preserve, prep::Whitespace::Collapse,
+                                               prep::LetterCase::UppercaseFirstChar, prep::Quotes::Ascii});
+    // The checkpoint uses commas for pauses. Preserve spaces introduced by these ordered replacements.
+    static constexpr std::pair<std::string_view, std::string_view> replacements[] = {
+        {"...", ", "}, {"…", ", "}, {":", ","}, {" - ", ", "}, {";", ", "},
+        {"—", "-"}, {"–", "-"}, {" ,", ","},
     };
-    for (const auto & [old_text, new_text] : replacements) {
-        size_t search = 0;
-        while ((search = normalized.find(old_text, search)) != std::string::npos) {
-            normalized.replace(search, old_text.size(), new_text);
-            search += new_text.size();
-        }
-    }
+    for (const auto & [from, to] : replacements)
+        normalized = engine::text::replace_all(std::move(normalized), from, to);
+    while (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
+    if (normalized.empty()) return ".";
 
-    normalized = io::trim_ascii_whitespace(std::move(normalized));
-    const std::vector<std::string> sentence_enders = {".", "!", "?", "-", ",", "、", "，", "。", "？", "！"};
-    const bool has_sentence_ender = std::any_of(
-        sentence_enders.begin(),
-        sentence_enders.end(),
-        [&](const std::string & ending) {
-            return normalized.size() >= ending.size() &&
-                normalized.compare(normalized.size() - ending.size(), ending.size(), ending) == 0;
-        });
-    if (normalized.empty() || !has_sentence_ender) {
-        normalized.push_back('.');
-    }
+    static const prep::TerminalPunctuation english{".", {"!", "?", "-", ","}};
+    static const prep::TerminalPunctuation multi{".", {"!", "?", "-", ",", "、", "，", "。", "？", "！"}};
+    (multilingual ? multi : english).apply(normalized);
     return normalized;
 }
 
@@ -426,12 +363,10 @@ std::vector<std::string> supported_chatterbox_language_codes() {
 }
 
 std::string normalize_chatterbox_language_code(const std::string & language) {
-    std::string normalized = engine::io::lowercase_ascii(io::trim_ascii_whitespace(language.empty() ? "en" : language));
-    const auto dash = normalized.find('-');
-    if (dash != std::string::npos) {
-        normalized = normalized.substr(0, dash);
-    }
-    if (supported_chatterbox_languages().count(normalized) == 0) {
+    static const auto supported = supported_chatterbox_language_codes();
+    const auto key = text::language_key(language.empty() ? "en" : language);
+    const std::string normalized(text::base_language(key, "-"));
+    if (text::language_index(supported, normalized) < 0) {
         throw std::runtime_error("unsupported Chatterbox language: " + language);
     }
     return normalized;
@@ -463,7 +398,7 @@ std::vector<int32_t> encode_chatterbox_multilingual_text(
         // NFKC before the lookup: the dictionary's words are written with composed,
         // canonical characters. The reference normalizes the readings too (NFKD at
         // the end of its hiragana_normalize), which the step below keeps.
-        prepared = normalize_nfkc(prepared);
+        prepared = text::normalization::normalize_unicode(prepared, text::normalization::UnicodeForm::NFKC);
         if (japanese) {
             std::string kana;
             kana.reserve(prepared.size() * 2);

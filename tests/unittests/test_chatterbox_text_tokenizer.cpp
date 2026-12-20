@@ -1,5 +1,5 @@
 #include "engine/models/chatterbox/text_tokenizer.h"
-#include "engine/framework/text/transliteration/japanese_kanji.h"
+#include "engine/framework/text/pronunciation/japanese_kanji.h"
 
 #include "test_assert.h"
 
@@ -370,6 +370,13 @@ void test_truncated_japanese_dictionary_is_refused() {
 
 int main() {
     try {
+        using chatterbox::normalize_chatterbox_tts_text;
+        engine::test::require(normalize_chatterbox_tts_text("ß is\u00a0a letter…", false) == "SS is a letter,",
+                              "English initial expansion and pause");
+        engine::test::require(normalize_chatterbox_tts_text("  hello。", false) == "hello。.",
+                              "English capitalization precedes trimming");
+        engine::test::require(normalize_chatterbox_tts_text("hello。", true) == "Hello。",
+                              "multilingual sentence endings");
         test_multilingual_lowercase_matches_python_str_lower();
         test_korean_decomposition_preserves_tokenizer_behavior();
         test_chinese_is_written_as_cangjie_codes();
