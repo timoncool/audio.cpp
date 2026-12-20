@@ -61,6 +61,8 @@ struct DurationPolicy {
             return false;
         if (mode != Mode::Maximum)
             return planned != requested;
+        if (!planned.empty() && planned.front() == '+')
+            planned.remove_prefix(1);
         const auto value = parse_seconds(planned);
         return !value || *value > seconds;
     }
@@ -88,10 +90,14 @@ struct DurationPolicy {
                 // Block scalar contents (e.g. caption: |) are deeper than the root mapping.
                 if (!root)
                     root = indent;
-                if (indent == *root && line.substr(indent, 8) == "duration") {
-                    const auto colon = line.find_first_not_of(" \t", indent + 8);
-                    if (colon != std::string_view::npos && line[colon] == ':')
-                        return {start, indent};
+                if (indent == *root) {
+                    for (const std::string_view key : {"duration", "'duration'", "\"duration\""}) {
+                        if (line.substr(indent, key.size()) != key)
+                            continue;
+                        const auto colon = line.find_first_not_of(" \t", indent + key.size());
+                        if (colon != std::string_view::npos && line[colon] == ':')
+                            return {start, indent};
+                    }
                 }
             }
             start = end + 1;

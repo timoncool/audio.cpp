@@ -77,6 +77,22 @@ int main() {
         maximum.correct_plan(plan, position, maximum.maximum_text());
         assert(plan == caption + "  duration: 120\n");
     }
+    const std::string quoted_prefix = "<think>\n  # 'duration': 30\n  caption: |\n    \"duration\": 45\n"
+                                      "  'duration_sec': 60\n  bpm: 80\n";
+    for (const auto key : {"'duration' ", "\"duration\"\t"}) {
+        for (const auto value : {" '+180'", "\n    - 90", "\n    seconds: 90"}) {
+            std::string plan = quoted_prefix + "  " + key + ":" + value + "\nlanguage: en\n";
+            const auto position = DurationPolicy::maximum_position(plan);
+            assert(position.cut == quoted_prefix.size() && position.indent == 2);
+            maximum.correct_plan(plan, position, maximum.maximum_text());
+            assert(plan == quoted_prefix + "  duration: 120\n");
+        }
+    }
+    assert(!DurationPolicy::parse_seconds("+90"));
+    for (const auto planned : {"+0.08", "+90", "+120"})
+        assert(!maximum.needs_correction(planned, "120"));
+    for (const auto planned : {"+", "++90", "+-90", "+nan", "+inf", "+90s", "+0.079", "+120.01", "+180"})
+        assert(maximum.needs_correction(planned, "120"));
     const auto precise = DurationPolicy::select(false, {}, {}, DurationPolicy::parse_seconds("119.99999999999999"));
     assert(precise.maximum_text() == "119.99999999999999");
     assert(precise.needs_correction("120", precise.maximum_text()));

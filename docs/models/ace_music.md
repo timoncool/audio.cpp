@@ -91,7 +91,7 @@ lines from Q4_0 and all eight from Q8_0.
 | `lyrics` | text | empty | Lyrics; empty selects instrumental generation. |
 | `stop_after` | `semantic`, `audio` | `audio` | Stop after exporting codes (offline only) or render the song. |
 | `export_semantic` | bool | `false` | Include `semantic.json` alongside the audio. |
-| `duration_sec` | float, 0.08–600 | `30` | Plan duration and hard limit in seconds. |
+| `duration_sec` | float, (0.08, 600] | `30` | Plan duration and hard limit in seconds. Legacy float rounding rejects 0.08; use 0.09 or more. Both `target_duration_sec` and `max_duration_sec` accept 0.08. |
 | `natural_duration` | bool | `false` | Keep the model's plan and generate until EOS, 600 seconds or the aligned context limit. |
 | `target_duration_sec` | float, 0.08–600 | unset | Plan for this duration and allow extra time for the ending. |
 | `max_duration_sec` | float, 0.08–600 | unset | Hard limit. Keep a valid shorter plan; replace a missing, invalid or longer duration with this limit. |
