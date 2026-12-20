@@ -107,6 +107,200 @@ std::string GigaAMAssets::decode(const std::vector<int32_t> & ids, size_t head) 
 
 namespace {
 
+// transcribe.cpp names of the Zapformer encoder, its single RNN-T head and the language conditioning.
+assets::transcribe_cpp::NameRules transcribe_cpp_rules(const std::string & head) {
+    const std::string h = "heads." + head;
+    const std::string e = "encoder.encoder.encoders.$1.layers.$2.";
+    const std::vector<std::pair<std::string, std::string>> table = {
+        {R"(^frontend\.(mel_filterbank|window)$)", "frontend.$1"},
+        {R"(^enc\.frontend\.conv\.0\.(weight|bias)$)", "encoder.encoder_embed.conv1.$1"},
+        {R"(^enc\.frontend\.conv\.1\.(weight|bias)$)", "encoder.encoder_embed.conv2.$1"},
+        {R"(^enc\.frontend\.conv\.2\.(weight|bias)$)", "encoder.encoder_embed.conv3.$1"},
+        {R"(^enc\.frontend\.convnext\.conv\.dw\.(weight|bias)$)", "encoder.encoder_embed.convnext.depthwise_conv.$1"},
+        {R"(^enc\.frontend\.convnext\.conv\.pw([12])\.(weight|bias)$)", "encoder.encoder_embed.convnext.pointwise_conv$1.$2"},
+        {R"(^enc\.frontend\.out\.(weight|bias)$)", "encoder.encoder_embed.out.$1"},
+        {R"(^enc\.stages\.(\d+)\.proj\.weight$)", "encoder.encoder.encoders.$1.proj.weight"},
+        {R"(^enc\.stages\.(\d+)\.proj_out\.weight$)", "encoder.encoder.encoders.$1.proj.weight_t"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.ff([12])\.in\.(weight|bias)$)", e + "feed_forward$3.in_proj.$4"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.ff([12])\.out\.(weight|bias)$)", e + "feed_forward$3.out_proj.$4"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.attn\.in_norm\.weight$)", e + "self_attn.in_norm.weight"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.attn\.qk_in\.(weight|bias)$)", e + "self_attn.qk_in_proj.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.attn\.vg_in\.(weight|bias)$)", e + "self_attn.vg_in_proj.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.attn\.out\.(weight|bias)$)", e + "self_attn.out_proj.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.conv_in\.(weight|bias)$)", e + "conv_module.in_proj.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.conv_out\.(weight|bias)$)", e + "conv_module.out_proj.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.conv\.dw\.(weight|bias)$)", e + "conv_module.depthwise_conv.$3"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.conv\.weighted_mean\.weight$)", e + "conv_module.weighted_mean.weights"},
+        {R"(^enc\.stages\.(\d+)\.layers\.(\d+)\.out_norm\.weight$)", e + "norm.weight"},
+        {R"(^pred\.embed\.weight$)", h + ".decoder.embed.weight"},
+        {R"(^pred\.lstm\.0\.Wx$)", h + ".decoder.lstm.weight_ih_l0"},
+        {R"(^pred\.lstm\.0\.Wh$)", h + ".decoder.lstm.weight_hh_l0"},
+        {R"(^pred\.lstm\.0\.bias$)", h + ".decoder.lstm.bias_ih_l0"},
+        {R"(^joint\.(enc|pred)\.(weight|bias)$)", h + ".joint.$1.$2"},
+        {R"(^joint\.out\.(weight|bias)$)", h + ".joint.joint_net.1.$1"},
+        {R"(^lang\.embed\.weight$)", "language_embedding.weight"},
+        {R"(^lang\.film\.(\d+)\.(weight|bias)$)", "encoder.language_film.projections.$1.$2"},
+        {R"(^lang\.fusion\.0\.(weight|bias)$)", "language_fusion.kernel.0.$1"},
+        {R"(^lang\.fusion\.0\.emb\.weight$)", "language_fusion.kernel.0.language.weight"},
+        {R"(^lang\.fusion\.1\.(weight|bias)$)", "language_fusion.kernel.3.$1"},
+    };
+    std::vector<std::pair<const char *, const char *>> view;
+    view.reserve(table.size());
+    for (const auto & [pattern, replacement] : table) view.emplace_back(pattern.c_str(), replacement.c_str());
+    return assets::transcribe_cpp::compile_rules(view);
+}
+
+std::shared_ptr<const GigaAMAssets> load_transcribe_cpp_assets(const std::filesystem::path & path) {
+    const assets::GgufMetadata m(path);
+    const auto fail = [&](const std::string & what) -> std::runtime_error {
+        return std::runtime_error("transcribe.cpp GigaAM GGUF " + what + ": " + path.string());
+    };
+    if (m.require_string("stt.gigaam.encoder.type") != "zapformer") {
+        throw fail("is not a Zapformer checkpoint (GigaAM v3 files load from audio.cpp packages)");
+    }
+    auto out = std::make_shared<GigaAMAssets>();
+    auto & z = out->zapformer_encoder;
+    out->zapformer = true;
+    out->rnnt = true;
+    const auto activation = m.find_string("stt.gigaam.encoder.activation").value_or("silu");
+    if (activation != "silu" && activation != "swish") throw fail("has an unsupported activation " + activation);
+    z.shifted_swish = activation == "swish";
+    if (!m.find_bool("stt.gigaam.encoder.causal_frontend").value_or(true)) throw fail("needs the causal frontend");
+    z.features = m.require_int("stt.gigaam.encoder.feat_in");
+    const auto frontend = m.require_int_array("stt.gigaam.encoder.frontend_channels");
+    if (frontend.size() != 3) throw fail("has frontend_channels of the wrong length");
+    std::copy(frontend.begin(), frontend.end(), z.frontend_channels);
+    const auto layers = m.require_int_array("stt.gigaam.encoder.stage_layers");
+    const auto n = layers.size();
+    const auto stage = [&](const char * key) {
+        auto values = m.require_int_array(key);
+        if (values.size() != n) throw fail(std::string("has ") + key + " of the wrong length");
+        return values;
+    };
+    const auto dims = stage("stt.gigaam.encoder.stage_dims");
+    const auto heads = stage("stt.gigaam.encoder.stage_heads");
+    const auto qdims = stage("stt.gigaam.encoder.stage_qdim");
+    const auto vdims = stage("stt.gigaam.encoder.stage_vdim");
+    const auto multiples = stage("stt.gigaam.encoder.stage_ff_mult");
+    const auto kernels = stage("stt.gigaam.encoder.stage_conv_kernel");
+    const auto ds = stage("stt.gigaam.encoder.stage_downsampling");
+    if (std::any_of(ds.begin(), ds.end(), [](int64_t factor) { return factor <= 0; })) {
+        throw fail("requires positive stage_downsampling factors");
+    }
+    if (n == 0 || dims[0] != m.require_int("stt.gigaam.encoder.d_model")) throw fail("has inconsistent stage dimensions");
+    z.embed_dim = dims[0];
+    GigaAMAssets::TranscribeCppScales scales;
+    scales.stack_input = m.require_f32_array("stt.gigaam.encoder.stage_input_scales");
+    if (scales.stack_input.size() != n) throw fail("has stage_input_scales of the wrong length");
+    for (size_t i = 0; i < n; ++i) {
+        if (qdims[i] % 2 != 0 || (kernels[i] != 0 && kernels[i] % 2 == 0)) {
+            throw fail("has an unsupported head or kernel width");
+        }
+        z.stacks.push_back({dims[i], layers[i], heads[i], qdims[i], vdims[i], multiples[i], kernels[i], ds[i]});
+        const auto key = "stt.gigaam.encoder.stage_" + std::to_string(i) + ".residual_scales";
+        scales.stack_residual.push_back(m.require_f32_array(key.c_str()));
+        if (static_cast<int64_t>(scales.stack_residual.back().size()) != layers[i] + 1) {
+            throw fail("has " + key + " of the wrong length");
+        }
+    }
+    scales.out_scale = m.require_f32("stt.gigaam.encoder.out_norm.scale");
+    scales.out_eps = m.require_f32("stt.gigaam.encoder.out_norm.eps");
+    out->transcribe_cpp = std::move(scales);
+
+    GigaAMHead head;
+    head.name = m.require_string("stt.variant").find("-raw-") != std::string::npos ? "raw" : "e2e";
+    if (m.require_int("stt.gigaam.predictor.n_layers") != 1) throw fail("needs a single-layer LSTM predictor");
+    if (m.require_string("stt.gigaam.joint.activation") != "relu") throw fail("needs a ReLU joint");
+    head.predictor_hidden = m.require_int("stt.gigaam.predictor.hidden");
+    head.joint_hidden = m.require_int("stt.gigaam.joint.hidden");
+    head.classes = m.require_int("stt.gigaam.joint.num_classes");
+    if (m.has("stt.gigaam.rnnt.max_symbols")) {
+        head.max_symbols_per_step = m.require_int("stt.gigaam.rnnt.max_symbols");
+        if (head.max_symbols_per_step <= 0) throw fail("requires positive stt.gigaam.rnnt.max_symbols");
+    }
+    const auto tokens = m.require_string_array("tokenizer.ggml.tokens");
+    const auto token_scores = m.require_f32_array("tokenizer.ggml.scores");
+    const auto token_types = m.require_int_array("tokenizer.ggml.token_type");
+    const auto blank = m.require_int("tokenizer.ggml.blank_token_id");
+    if (static_cast<int64_t>(tokens.size()) != head.classes || token_scores.size() != tokens.size() ||
+        token_types.size() != tokens.size() || blank != head.classes - 1 ||
+        m.require_int("stt.gigaam.predictor.vocab") != head.classes) {
+        throw fail("vocabulary does not match the classifier");
+    }
+    // The blank class follows the SentencePiece pieces.
+    for (int64_t i = 0; i < blank; ++i) {
+        const auto type = token_types[static_cast<size_t>(i)];
+        if (type < 1 || type > 6) throw fail("has an unknown token type");
+        head.pieces.push_back({static_cast<int>(i), token_scores[static_cast<size_t>(i)], tokens[static_cast<size_t>(i)],
+            static_cast<tokenizers::SentencePieceType>(type)});
+    }
+    const auto tokenizer_model = m.require_string("tokenizer.ggml.model");
+    if (tokenizer_model != "bpe" && tokenizer_model != "unigram") throw fail("has an unknown tokenizer model " + tokenizer_model);
+    tokenizers::load_sentencepiece_pieces(head.pieces,
+        tokenizer_model == "bpe" ? tokenizers::SentencePieceModelType::Bpe : tokenizers::SentencePieceModelType::Unigram);
+    out->heads.push_back(std::move(head));
+    out->source = assets::transcribe_cpp::open_renamed(path, transcribe_cpp_rules(out->heads.front().name));
+
+    if (m.has("stt.gigaam.language.codes")) {
+        out->languages = m.require_string_array("stt.gigaam.language.codes");
+        z.language_dim = m.require_int("stt.gigaam.language.embedding_dim");
+        const auto film = m.require_int_array("stt.gigaam.language.film_layers");
+        if (film.empty()) throw fail("has no FiLM layers");
+        z.film_every = film[0] + 1;
+        for (size_t i = 0; i < film.size(); ++i) {
+            if (film[i] != static_cast<int64_t>(i + 1) * z.film_every - 1) throw fail("has FiLM layers off a fixed interval");
+        }
+        z.fusion_hidden = out->source->require_metadata("language_fusion.kernel.0.bias").shape.at(0);
+        const auto slots = out->source->require_metadata("language_embedding.weight").shape.at(0);
+        if (slots <= static_cast<int64_t>(out->languages.size())) throw fail("has too few language slots");
+        out->default_language = "auto";
+        out->language_embeddings = out->source->require_f32("language_embedding.weight", {slots, z.language_dim});
+    } else {
+        out->languages = {"ru", "en"};
+    }
+
+    if (m.require_string("stt.frontend.type") != "mel" || m.require_int("stt.frontend.sample_rate") != 16000 ||
+        m.require_int("stt.frontend.num_mels") != z.features || m.find_bool("stt.frontend.center").value_or(false) ||
+        m.require_string("stt.frontend.window") != "hann_periodic" || m.require_string("stt.frontend.normalize") != "none" ||
+        m.require_number("stt.frontend.pre_emphasis") != 0.0 || m.require_number("stt.frontend.dither") != 0.0) {
+        throw fail("has a frontend audio.cpp does not compute");
+    }
+    audio::STFTConfig stft;
+    stft.n_fft = m.require_int("stt.frontend.n_fft");
+    stft.win_length = m.require_int("stt.frontend.win_length");
+    if (stft.win_length <= 0 || stft.win_length > stft.n_fft) {
+        throw fail("requires 0 < win_length <= n_fft");
+    }
+    stft.hop_length = m.require_int("stt.frontend.hop_length");
+    // The fixed streaming contexts require 40 ms per encoder frame (four 10 ms hops at 16 kHz).
+    if (stft.hop_length != 160) throw fail("requires stt.frontend.hop_length = 160");
+    stft.center = false;
+    const auto window = out->source->require_f32("frontend.window", {stft.win_length});
+    const int64_t bins = stft.n_fft / 2 + 1;
+    audio::AudioTensor filterbank;
+    filterbank.shape = {z.features, bins};
+    filterbank.values = out->source->require_f32("frontend.mel_filterbank", {z.features, bins});
+    out->frontend = std::make_unique<GigaAMFrontend>(stft, window, std::move(filterbank));
+    // transcribe.cpp packages carry no streaming config. Their Zapformer checkpoints, GigaAM-v4 and Multilingual-v2,
+    // are dual-mode with one config.json: chunk_size [-1, 4, 8, 16], window_size [32, 0] for each chunk,
+    // streaming.contexts 160/320/640 ms with left_context 32.
+    const int64_t frame_ms = 1000 * stft.hop_length * 4 / 16000;
+    const auto downsampling = z.max_downsampling();
+    for (const int64_t ms : {160, 320, 640}) {
+        GigaAMAssets::StreamContext c;
+        c.future_context_ms = ms;
+        c.encoder.chunk = ms / frame_ms;
+        c.encoder.left_context = 32;
+        if (c.encoder.chunk % downsampling != 0 || c.encoder.left_context % downsampling != 0) {
+            throw fail("has a " + std::to_string(ms) + " ms streaming context incompatible with encoder downsampling");
+        }
+        c.encoder.window_left = 32;
+        c.encoder.window_right = 0;
+        out->stream_contexts.push_back(c);
+    }
+    return out;
+}
+
 // The v3/multilingual rotary Conformer settings, shared by the ASR checkpoints and GigaAM's VAD.
 void load_conformer_config(GigaAMAssets & out, const io::json::Value & encoder) {
     namespace json = io::json;
@@ -128,6 +322,10 @@ void load_conformer_config(GigaAMAssets & out, const io::json::Value & encoder) 
 }
 
 }  // namespace
+
+bool is_transcribe_cpp_file(const std::filesystem::path & path) {
+    return assets::transcribe_cpp::is_file(path, "rnnt", "gigaam");
+}
 
 std::shared_ptr<const GigaAMAssets> load_gigaam_assets(const std::filesystem::path & path) {
     namespace json = io::json;

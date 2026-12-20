@@ -65,8 +65,8 @@ public:
         }
         const auto type = assets::parse_tensor_storage_type(
             runtime::find_option(options.options, {"gigaam_asr.weight_type", "weight_type"}).value_or("native"));
-        const auto head = runtime::find_option(options.options, {"gigaam_asr.head", "head"}).value_or("e2e");
-        head_ = assets_->head_index(head);
+        const auto head = runtime::find_option(options.options, {"gigaam_asr.head", "head"});
+        head_ = !head && assets_->heads.size() == 1 ? 0 : assets_->head_index(head.value_or("e2e"));
         weights_ = load_gigaam_weights(*assets_, execution_context(), type, head_);
         runtime_ = std::make_unique<GigaAMRuntime>(*assets_, *weights_, execution_context());
     }
@@ -204,7 +204,7 @@ protected:
         const auto & span = row.chunks[index];
         const std::vector<float> samples(row.mono.begin() + span.start_sample, row.mono.begin() + span.end_sample);
         const auto frontend_start = std::chrono::steady_clock::now();
-        auto features = assets_->frontend->extract(samples, static_cast<size_t>(options().backend.threads));
+        auto features = assets_->frontend->extract(samples, 1);
         return {std::move(features), debug::elapsed_ms(frontend_start)};
     }
 

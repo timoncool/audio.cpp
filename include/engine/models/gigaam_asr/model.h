@@ -74,6 +74,7 @@ struct GigaAMWeights {
     core::TensorValue embedding;
 };
 
+bool is_transcribe_cpp_file(const std::filesystem::path & path);
 std::shared_ptr<const GigaAMAssets> load_gigaam_assets(const std::filesystem::path & path);
 // GigaAM's VAD checkpoint (vad.safetensors and vad_config.json), packaged for the gigaam_vad family.
 std::shared_ptr<const GigaAMAssets> load_gigaam_vad_assets(const std::filesystem::path & path);
