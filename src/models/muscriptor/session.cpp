@@ -278,7 +278,9 @@ runtime::TaskResult MuScriptorSession::transcribe(
     const std::string instruments = runtime::find_option(request.options, {"instruments"}).value_or("");
     const auto forbidden_tokens = instruments.empty() ? std::vector<int32_t>{} : tokenizer_.forbidden_token_ids(instruments);
     const auto instrument_ids = tokenizer_.condition_instrument_ids(instruments);
-    const auto chunks = frontend_.extract_chunks(*request.audio_input);
+    const auto & audio = *request.audio_input;
+    const auto chunks = frontend_.extract_chunks(audio);
+    const double duration_seconds = static_cast<double>(audio.samples.size() / audio.channels) / audio.sample_rate;
     std::vector<MuScriptorGeneratedChunk> generated;
     generated.reserve(chunks.size());
     size_t published_events = 0;
@@ -329,19 +331,22 @@ runtime::TaskResult MuScriptorSession::transcribe(
         for (size_t j = 0; j < batch_generated.size(); ++j) {
             generated.push_back(std::move(batch_generated[j]));
         }
-        if (stream_sink) {
+        if (stream_sink && batch_end < chunks.size()) {
             emit_stream_events(
-                tokenizer_.decode_chunks(generated),
+                tokenizer_.decode_chunks(generated, duration_seconds, false),
                 published_events,
-                std::min(batch_end, chunks.size()),
+                batch_end,
                 chunks.size(),
                 stream_sink);
         }
     }
     const auto decode_events_start = Clock::now();
-    const auto decoded = tokenizer_.decode_chunks(generated);
+    const auto decoded = tokenizer_.decode_chunks(generated, duration_seconds);
     const std::string events_json = muscriptor_events_to_json(decoded);
     engine::debug::timing_log_scalar("muscriptor.decode_events_ms", engine::debug::elapsed_ms(decode_events_start, Clock::now()));
+    if (stream_sink) {
+        emit_stream_events(decoded, published_events, chunks.size(), chunks.size(), stream_sink);
+    }
     runtime::TaskResult result;
     result.text_output = runtime::Transcript{events_json, "midi-json"};
     switch (output_format_from_request(request)) {

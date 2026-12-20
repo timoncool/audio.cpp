@@ -30,7 +30,10 @@ public:
     std::vector<int32_t> tie_section_token_ids(const std::set<std::pair<int, int>> & open_notes) const;
     std::set<std::pair<int, int>> open_note_keys(const std::vector<MuScriptorGeneratedChunk> & chunks) const;
     std::string instrument_for_program(int program) const;
-    std::vector<MuScriptorEvent> decode_chunks(const std::vector<MuScriptorGeneratedChunk> & chunks) const;
+    std::vector<MuScriptorEvent> decode_chunks(
+        const std::vector<MuScriptorGeneratedChunk> & chunks,
+        std::optional<double> duration_seconds = std::nullopt,
+        bool is_final = true) const;
 
 private:
     int32_t token_id(const std::string & type, int value) const;

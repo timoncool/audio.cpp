@@ -4,9 +4,11 @@
 #include "engine/framework/io/text.h"
 #include "engine/framework/midi/midi_file.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -18,7 +20,7 @@ namespace {
 
 constexpr int kDrumProgram = 128;
 constexpr double kFrameRate = 100.0;
-constexpr double kMinimumNoteDuration = 0.01;
+constexpr int kMinimumNoteTicks = 1;
 
 std::string event_key(const std::string & type, int value) {
     return type + ":" + std::to_string(value);
@@ -304,10 +306,25 @@ std::set<std::pair<int, int>> MuScriptorTokenizer::open_note_keys(
     return open;
 }
 
-std::vector<MuScriptorEvent> MuScriptorTokenizer::decode_chunks(const std::vector<MuScriptorGeneratedChunk> & chunks) const {
+std::vector<MuScriptorEvent> MuScriptorTokenizer::decode_chunks(
+    const std::vector<MuScriptorGeneratedChunk> & chunks,
+    std::optional<double> duration_seconds,
+    bool is_final) const {
+    if (duration_seconds && (!std::isfinite(*duration_seconds) || *duration_seconds < 0.0)) {
+        throw std::invalid_argument("MuScriptor duration must be finite and non-negative");
+    }
+    struct OpenNote {
+        double minimum_end;
+        int index;
+    };
+    struct NoteSpan {
+        double onset;
+        std::optional<size_t> end_position;
+        double earliest_end = 0.0;
+    };
     std::vector<MuScriptorEvent> out;
-    std::map<NoteKey, double> open;
-    std::map<NoteKey, int> key_to_index;
+    std::map<NoteKey, OpenNote> open;
+    std::map<NoteKey, std::vector<NoteSpan>> spans;
     int next_index = 0;
 
     auto close_note = [&](int program, int pitch, double time) {
@@ -316,32 +333,20 @@ std::vector<MuScriptorEvent> MuScriptorTokenizer::decode_chunks(const std::vecto
         if (open_it == open.end()) {
             return;
         }
-        open.erase(open_it);
-        const auto index_it = key_to_index.find(key);
-        if (index_it != key_to_index.end()) {
-            const int matched_index = index_it->second;
-            key_to_index.erase(index_it);
-            MuScriptorEvent event;
-            event.kind = MuScriptorEvent::Kind::End;
-            event.end = {time, matched_index};
-            out.push_back(std::move(event));
+        if (duration_seconds) {
+            time = std::min(time, *duration_seconds);
         }
-    };
-
-    auto start_note = [&](int program, int pitch, double time) {
-        const auto instrument = instrument_for_program(program);
         MuScriptorEvent event;
-        event.kind = MuScriptorEvent::Kind::Start;
-        event.start = {pitch, time, next_index, instrument};
-        open[{program, pitch}] = time;
-        key_to_index[{program, pitch}] = next_index;
-        ++next_index;
+        event.kind = MuScriptorEvent::Kind::End;
+        event.end = {std::max(time, open_it->second.minimum_end), open_it->second.index};
+        spans.at(key).back().end_position = out.size();
+        open.erase(open_it);
         out.push_back(std::move(event));
     };
 
     for (size_t chunk_index = 0; chunk_index < chunks.size(); ++chunk_index) {
         const double seek = static_cast<double>(chunk_index) * 5.0;
-        const std::optional<double> next_seek = chunk_index + 1 < chunks.size()
+        const std::optional<double> next_seek = !is_final || chunk_index + 1 < chunks.size()
             ? std::optional<double>(static_cast<double>(chunk_index + 1) * 5.0)
             : std::nullopt;
         int tick = static_cast<int>(std::llround(seek * kFrameRate));
@@ -398,23 +403,28 @@ std::vector<MuScriptorEvent> MuScriptorTokenizer::decode_chunks(const std::vecto
                 program = event.value;
             } else if (event.type == "velocity") {
                 velocity = event.value;
-            } else if (event.type == "drum") {
-                const double time = static_cast<double>(tick) / kFrameRate;
-                if (!next_seek.has_value() || time < *next_seek) {
-                    start_note(kDrumProgram, event.value, time);
-                    close_note(kDrumProgram, event.value, time + kMinimumNoteDuration);
-                }
-            } else if (event.type == "pitch" && program.has_value() && velocity.has_value()) {
+            } else if (event.type == "drum" || (event.type == "pitch" && program && velocity)) {
                 const double time = static_cast<double>(tick) / kFrameRate;
                 if (next_seek.has_value() && time >= *next_seek) {
                     continue;
                 }
-                const NoteKey key{*program, event.value};
-                if (open.count(key)) {
-                    close_note(key.program, key.pitch, time);
+                const bool drum = event.type == "drum";
+                const NoteKey key{drum ? kDrumProgram : *program, event.value};
+                close_note(key.program, key.pitch, time);
+                // Compare the next frame directly: adding 0.01 can round past the exact audio edge.
+                const double minimum_end = static_cast<double>(tick + kMinimumNoteTicks) / kFrameRate;
+                if ((!drum && *velocity == 0) || (duration_seconds && minimum_end > *duration_seconds)) {
+                    continue;
                 }
-                if (*velocity > 0) {
-                    start_note(key.program, key.pitch, time);
+                MuScriptorEvent start;
+                start.kind = MuScriptorEvent::Kind::Start;
+                start.start = {key.pitch, time, next_index, instrument_for_program(key.program)};
+                open.emplace(key, OpenNote{minimum_end, next_index});
+                spans[key].push_back({time, std::nullopt});
+                ++next_index;
+                out.push_back(std::move(start));
+                if (drum) {
+                    close_note(key.program, key.pitch, minimum_end);
                 }
             }
         }
@@ -428,12 +438,56 @@ std::vector<MuScriptorEvent> MuScriptorTokenizer::decode_chunks(const std::vecto
             }
         }
     }
-    std::vector<NoteKey> to_close;
-    for (const auto & item : open) {
-        to_close.push_back(item.first);
+    const size_t explicit_events = out.size();
+    if (is_final) {
+        while (!open.empty()) {
+            const auto & [key, note] = *open.begin();
+            close_note(key.program, key.pitch, note.minimum_end);
+        }
     }
-    for (const auto & key : to_close) {
-        close_note(key.program, key.pitch, open[key] + kMinimumNoteDuration);
+    // MIDI pairs equal pitches FIFO. Only an earlier onset with a strictly
+    // later end breaks pairing; overlaps and equal onsets are otherwise valid.
+    for (auto & entry : spans) {
+        auto & notes = entry.second;
+        if (notes.size() < 2) {
+            continue;
+        }
+        std::sort(notes.begin(), notes.end(), [](const NoteSpan & lhs, const NoteSpan & rhs) {
+            return lhs.onset < rhs.onset;
+        });
+        // Only known ends constrain earlier notes, never an unresolved tie.
+        double earliest_end = std::numeric_limits<double>::infinity();
+        for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+            if (it->end_position && *it->end_position < explicit_events) {
+                earliest_end = std::min(earliest_end, out[*it->end_position].end.end_time);
+            }
+            it->earliest_end = earliest_end;
+        }
+        double previous_end = 0.0;
+        size_t first = 0;
+        while (first < notes.size()) {
+            size_t next = first + 1;
+            while (next < notes.size() && notes[next].onset == notes[first].onset) {
+                ++next;
+            }
+            double group_end = previous_end;
+            for (size_t i = first; i < next; ++i) {
+                const auto & note = notes[i];
+                if (!note.end_position) {
+                    continue;
+                }
+                auto & end = out[*note.end_position].end;
+                if (*note.end_position >= explicit_events) {
+                    // A synthetic final end must not invalidate a previously published end.
+                    end.end_time = std::max(end.end_time, previous_end);
+                } else if (next < notes.size() && end.end_time > notes[next].earliest_end) {
+                    end.end_time = std::max(previous_end, notes[next].onset);
+                }
+                group_end = std::max(group_end, end.end_time);
+            }
+            previous_end = group_end;
+            first = next;
+        }
     }
     return out;
 }
@@ -467,6 +521,11 @@ std::string muscriptor_events_to_json(const std::vector<MuScriptorEvent> & event
 }
 
 std::vector<std::byte> muscriptor_events_to_midi_bytes(const std::vector<MuScriptorEvent> & events) {
+    engine::midi::MidiFileOptions options;
+    options.preserve_note_events = true;
+    // At 120 BPM each 10 ms model frame spans exactly ten MIDI ticks.
+    options.ticks_per_beat = 500;
+    const double ticks_per_second = options.ticks_per_beat * 1000000.0 / options.tempo_us_per_beat;
     std::map<int, engine::midi::MidiNote> open_notes;
     std::vector<engine::midi::MidiNote> notes;
     for (const auto & event : events) {
@@ -485,12 +544,16 @@ std::vector<std::byte> muscriptor_events_to_midi_bytes(const std::vector<MuScrip
             if (it == open_notes.end()) {
                 throw std::runtime_error("MuScriptor MIDI event stream has unmatched note end");
             }
-            it->second.offset_seconds = event.end.end_time;
+            // A sample-accurate cutoff between ticks must not round up past the audio.
+            const double end_tick = std::round(event.end.end_time * ticks_per_second);
+            it->second.offset_seconds = end_tick / ticks_per_second > event.end.end_time
+                ? (end_tick - 1.0) / ticks_per_second
+                : event.end.end_time;
             notes.push_back(std::move(it->second));
             open_notes.erase(it);
         }
     }
-    return engine::midi::write_standard_midi_file(notes);
+    return engine::midi::write_standard_midi_file(notes, options);
 }
 
 }  // namespace engine::models::muscriptor
