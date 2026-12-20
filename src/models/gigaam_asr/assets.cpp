@@ -274,6 +274,7 @@ std::shared_ptr<const GigaAMAssets> load_transcribe_cpp_assets(const std::filesy
     stft.hop_length = m.require_int("stt.frontend.hop_length");
     // The fixed streaming contexts require 40 ms per encoder frame (four 10 ms hops at 16 kHz).
     if (stft.hop_length != 160) throw fail("requires stt.frontend.hop_length = 160");
+    if (stft.n_fft < stft.hop_length) throw fail("requires n_fft >= hop_length");
     stft.center = false;
     const auto window = out->source->require_f32("frontend.window", {stft.win_length});
     const int64_t bins = stft.n_fft / 2 + 1;
@@ -286,6 +287,11 @@ std::shared_ptr<const GigaAMAssets> load_transcribe_cpp_assets(const std::filesy
     // streaming.contexts 160/320/640 ms with left_context 32.
     const int64_t frame_ms = 1000 * stft.hop_length * 4 / 16000;
     const auto downsampling = z.max_downsampling();
+    for (const auto factor : ds) {
+        if (downsampling % factor != 0) {
+            throw fail("requires every stage_downsampling factor to divide the maximum factor");
+        }
+    }
     for (const int64_t ms : {160, 320, 640}) {
         GigaAMAssets::StreamContext c;
         c.future_context_ms = ms;
