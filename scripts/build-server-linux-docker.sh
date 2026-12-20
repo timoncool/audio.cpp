@@ -10,8 +10,32 @@
 # RUNPATH looks beside the program, in ../../models/higgs-engine, where a studio keeps the CUDA 13 runtime, cuBLAS and
 # cuFFT, and in ../../models/cuda12-runtime, where it keeps those of CUDA 12.9; libgomp is copied beside the program.
 #   scripts/build-server-linux-docker.sh <output folder> [cache folder] [cuda|cuda12|vulkan|cpu]
+#   YUE_BUILD_JOBS sets both the Docker CPU limit and the CMake job count.
+server_build_jobs() {
+  local cores jobs
+  if [[ -v YUE_BUILD_JOBS ]]; then
+    if [[ ! $YUE_BUILD_JOBS =~ ^[1-9][0-9]*$ ]]; then
+      echo "[ERROR] YUE_BUILD_JOBS must be a positive integer without leading zeros" >&2
+      return 1
+    fi
+    printf '%s\n' "$YUE_BUILD_JOBS"
+    return
+  fi
+  cores=$(nproc) || return 1
+  if [[ $1 == --inside ]]; then
+    jobs=$(( cores * 3 / 4 ))
+  else
+    jobs=$(( cores * 2 / 3 ))
+  fi
+  printf '%s\n' "$(( jobs > 0 ? jobs : 1 ))"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0
+fi
 set -euo pipefail
 
+jobs=$(server_build_jobs "${1:-}")
 VULKAN_SDK_VERSION="1.4.357.0"
 
 if [ "${1:-}" = "--inside" ]; then
@@ -63,7 +87,7 @@ if [ "${1:-}" = "--inside" ]; then
     -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON \
     '-DCMAKE_BUILD_RPATH=$ORIGIN;$ORIGIN/../../models/higgs-engine;$ORIGIN/../../models/cuda12-runtime' "${flags[@]}" >/dev/null
   echo "[..] build"
-  cmake --build "/cache/build-$backend" --target audiocpp_server -j "$(( $(nproc) * 3 / 4 ))" 2>&1 | tail -3
+  cmake --build "/cache/build-$backend" --target audiocpp_server -j "$jobs" 2>&1 | tail -3
   exe=$(find "/cache/build-$backend" -name audiocpp_server -type f -perm -u+x | head -1)
   mkdir -p "/out/$backend"
   cp "$exe" "/out/$backend/audiocpp_server"
@@ -94,6 +118,10 @@ cp "$repo/scripts/build-server-linux-docker.sh" "$out/.build-server-linux-docker
 image=ubuntu:22.04
 [ "$backend" = "cuda" ] && image=nvidia/cuda:13.3.1-devel-ubuntu22.04
 [ "$backend" = "cuda12" ] && image=nvidia/cuda:12.9.1-devel-ubuntu22.04
-docker run --rm --cpus "$(( $(nproc) * 2 / 3 ))" \
+jobs_env=()
+if [[ -v YUE_BUILD_JOBS ]]; then
+  jobs_env=(-e "YUE_BUILD_JOBS=$jobs")
+fi
+docker run --rm --cpus "$jobs" "${jobs_env[@]}" \
   -e CMAKE_C_COMPILER_LAUNCHER -e CMAKE_CXX_COMPILER_LAUNCHER -e CMAKE_CUDA_COMPILER_LAUNCHER \
   -v "$repo:/src:ro" -v "$(cd "$out" && pwd):/out" -v "$cache/$backend:/cache" "$image" bash /out/.build-server-linux-docker.sh --inside "$backend"
