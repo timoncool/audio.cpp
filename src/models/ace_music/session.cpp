@@ -1,5 +1,6 @@
 #include "engine/models/ace_music/loader.h"
 #include "engine/models/ace_music/decoder.h"
+#include "engine/models/ace_music/duration.h"
 #include "engine/models/ace_music/language_model.h"
 #include "engine/models/ace_music/render.h"
 
@@ -421,13 +422,32 @@ private:
             throw runtime::InvalidRequestError("ACE Music stop_after=semantic requires offline mode");
         song.export_semantic = song.semantic_only || runtime::parse_bool_option(
             runtime::find_option(request.options, {"export_semantic"}).value_or("false"), "export_semantic");
-        const auto duration = runtime::parse_positive_finite_float_option(request.options, {"duration_sec"}).value_or(30);
+        DurationPolicy duration;
+        try {
+            DurationPolicy::validate_presence(request.options, request.option_arrays);
+            const auto duration_option = [&](const char * key) -> std::optional<double> {
+                const auto text = runtime::find_option(request.options, {key});
+                if (!text)
+                    return std::nullopt;
+                const auto value = DurationPolicy::parse_seconds(*text);
+                if (!value)
+                    throw runtime::InvalidRequestError(std::string("ACE Music ") + key + " must be 0.08–600");
+                return value;
+            };
+            duration = DurationPolicy::select(
+                runtime::parse_bool_option(runtime::find_option(request.options, {"natural_duration"}).value_or("false"),
+                                           "natural_duration"),
+                runtime::parse_positive_finite_float_option(request.options, {"duration_sec"}),
+                duration_option("target_duration_sec"), duration_option("max_duration_sec"));
+        } catch (const std::invalid_argument & error) {
+            throw runtime::InvalidRequestError(error.what());
+        }
         const auto depth = runtime::parse_int_option(request.options, {"loop_depth"}).value_or(assets_->default_loop_depth);
         const auto steps = runtime::parse_int_option(request.options, {"num_inference_steps"}).value_or(15);
         const auto solver = runtime::find_option(request.options, {"sampler_mode"}).value_or("ab3");
         const bool score = runtime::parse_bool_option(
             runtime::find_option(request.options, {"generate_score"}).value_or("false"), "generate_score");
-        if (duration > 600 || duration < .08 || steps < 1)
+        if (steps < 1)
             throw runtime::InvalidRequestError("ACE Music duration_sec must be 0.08–600 and num_inference_steps must be positive");
         auto lyrics = runtime::find_option(request.options, {"lyrics"}).value_or("");
         if (lyrics.empty())
@@ -440,7 +460,10 @@ private:
             "<|im_end|>\n<|im_start|>assistant\n";
         std::string plan;
         io::ConfigMap metadata;
-        const auto duration_text = io::json::stringify_number(duration);
+        const auto duration_text = duration.mode == DurationPolicy::Mode::Maximum
+            ? duration.maximum_text() : io::json::stringify_number(duration.seconds);
+        const bool use_plan_duration = duration.mode == DurationPolicy::Mode::Natural ||
+                                       duration.mode == DurationPolicy::Mode::Maximum;
         for (int attempt = 0; attempt < 5; ++attempt) {
             const auto tokens = sample_stage(chat + plan, "plan", seed, depth, 1024);
             plan += assets_->lm_tokenizer->decode(tokens);
@@ -450,18 +473,42 @@ private:
             plan.resize(end + 8);
             const std::regex duration_line(R"((^|\n)duration:[^\n]*)");
             std::smatch match;
-            if (!std::regex_search(plan, match, duration_line) ||
-                std::regex_replace(match.str(), std::regex(R"(^\s*duration:\s*)"), "") != duration_text) {
-                size_t cut = match.empty() ? plan.find("</think>") : static_cast<size_t>(match.position());
-                if (!match.empty() && plan[cut] == '\n')
-                    ++cut;
-                plan = plan.substr(0, cut) + "duration: " + duration_text + "\n";
+            const auto parse_plan = [](const std::string & text) {
+                auto body = text.substr(0, text.size() - 8);
+                if (body.rfind("<think>", 0) == 0)
+                    body.erase(0, 7);
+                return io::yaml::parse_scalar_mapping(body);
+            };
+            std::string planned;
+            io::ConfigMap candidate;
+            DurationPolicy::PlanPosition position{end, 0};
+            if (duration.mode == DurationPolicy::Mode::Maximum)
+                position = DurationPolicy::maximum_position(std::string_view(plan).substr(0, end));
+            else if (!use_plan_duration && std::regex_search(plan, match, duration_line))
+                position.cut = static_cast<size_t>(match.position());
+            const bool has_line = position.cut != end;
+            if (use_plan_duration) {
+                try {
+                    candidate = parse_plan(plan);
+                } catch (const std::runtime_error &) {
+                    if (duration.mode != DurationPolicy::Mode::Maximum || !has_line)
+                        throw;
+                    // Regenerate the suffix, including any nested YAML under duration.
+                    duration.correct_plan(plan, position, duration_text);
+                    parse_plan(plan + "</think>");
+                    continue;
+                }
+                const auto found = candidate.find("duration");
+                if (found != candidate.end())
+                    planned = found->second;
+            } else if (has_line) {
+                planned = std::regex_replace(match.str(), std::regex(R"(^\s*duration:\s*)"), "");
+            }
+            if (duration.needs_correction(planned, duration_text)) {
+                duration.correct_plan(plan, position, duration_text);
                 continue;
             }
-            auto body = plan.substr(0, plan.size() - 8);
-            if (body.rfind("<think>", 0) == 0)
-                body.erase(0, 7);
-            metadata = io::yaml::parse_scalar_mapping(body);
+            metadata = use_plan_duration ? std::move(candidate) : parse_plan(plan);
             break;
         }
         if (metadata.empty())
@@ -478,7 +525,8 @@ private:
         const auto prompt = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" +
             caption + "\n\n# Metas\n- bpm: " + field("bpm") + "\n- timesignature: " + field("timesignature") +
             "\n- keyscale: " + field("keyscale") + "\n- duration: " +
-            std::to_string(static_cast<int64_t>(std::ceil(duration))) + " seconds\n<|endoftext|>\n";
+            (use_plan_duration ? field("duration") : std::to_string(static_cast<int64_t>(std::ceil(duration.seconds)))) +
+            " seconds\n<|endoftext|>\n";
         const auto lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
         auto prefix = chat + plan;
         if (score) {
@@ -490,12 +538,18 @@ private:
             prefix += "\n<abc>\n" + abc.substr(0, end + 6);
         }
         prefix += "\n\n";
-        const auto maximum = static_cast<int64_t>(std::floor(duration * 25));
+        const bool flexible = duration.mode == DurationPolicy::Mode::Natural ||
+                              duration.mode == DurationPolicy::Mode::Target;
+        const auto prefix_tokens = flexible ? assets_->lm_tokenizer->encode(prefix, true).size() : 0;
+        try {
+            song.maximum = duration.music_limit(static_cast<int64_t>(prefix_tokens), kv_cache_alignment_);
+        } catch (const std::invalid_argument & error) {
+            throw runtime::InvalidRequestError(error.what());
+        }
         song.prefix = std::move(prefix);
         song.solver = solver;
         song.seed = seed;
         song.depth = depth;
-        song.maximum = maximum;
         song.steps = steps;
         if (!song.semantic_only) {
             song.text = encoders_->encode(prompt, lyric);

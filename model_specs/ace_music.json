@@ -41,10 +41,33 @@
       {
         "name": "duration_sec",
         "type": "float",
-        "description": "Requested music duration in seconds.",
+        "description": "Plan duration and hard music limit in seconds. The 30-second default applies only without another duration option.",
         "min": 0.08,
         "max": 600,
         "default": 30,
+        "required": false
+      },
+      {
+        "name": "natural_duration",
+        "type": "bool",
+        "description": "Use the model plan and generate until EOS, context exhaustion or 600 seconds. True excludes all explicit duration options.",
+        "default": false,
+        "required": false
+      },
+      {
+        "name": "target_duration_sec",
+        "type": "float",
+        "description": "Plan duration in seconds with extra room for the ending. Excludes other duration modes.",
+        "min": 0.08,
+        "max": 600,
+        "required": false
+      },
+      {
+        "name": "max_duration_sec",
+        "type": "float",
+        "description": "Hard music limit in seconds. Keep a valid shorter model plan. Excludes other duration modes.",
+        "min": 0.08,
+        "max": 600,
         "required": false
       },
       {

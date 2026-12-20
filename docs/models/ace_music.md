@@ -91,7 +91,10 @@ lines from Q4_0 and all eight from Q8_0.
 | `lyrics` | text | empty | Lyrics; empty selects instrumental generation. |
 | `stop_after` | `semantic`, `audio` | `audio` | Stop after exporting codes (offline only) or render the song. |
 | `export_semantic` | bool | `false` | Include `semantic.json` alongside the audio. |
-| `duration_sec` | float, 0.08–600 | `30` | Requested duration. Generation can end earlier. |
+| `duration_sec` | float, 0.08–600 | `30` | Plan duration and hard limit in seconds. |
+| `natural_duration` | bool | `false` | Keep the model's plan and generate until EOS, 600 seconds or the aligned context limit. |
+| `target_duration_sec` | float, 0.08–600 | unset | Plan for this duration and allow extra time for the ending. |
+| `max_duration_sec` | float, 0.08–600 | unset | Hard limit. Keep a valid shorter plan; replace a missing, invalid or longer duration with this limit. |
 | `language` | language code, `auto` | `auto` | Lyric language; automatic selection uses the plan and packaged language classifier. |
 | `num_inference_steps` | positive integer | `15` | Diffusion solver intervals. |
 | `sampler_mode` | `ab3`, `euler` | `ab3` | Diffusion integration method. |
@@ -99,6 +102,17 @@ lines from Q4_0 and all eight from Q8_0.
 | `stream_chunk_policy` | `fixed`, `grow` | `fixed` | Streaming only. Use `grow` to receive the first audio sooner. |
 | `stream_frames_per_event` | integer, 32–768 | `768` | Streaming render window in music frames, including overlap. One frame is 40 ms. |
 | `generate_score` | bool | `false` | Generate an ABC score before music tokens. |
+
+Choose only one of `natural_duration=true`, `duration_sec`, `target_duration_sec` or `max_duration_sec`.
+With none set, the plan and limit remain 30 seconds. EOS can always end a song
+early. Limits round down to whole 25 Hz frames; at least two frames are required.
+The target adds 10% (4–20 seconds), capped at 600 seconds total. Only this
+extra time may shrink to fit the aligned 24,576-token context after the prompt,
+plan and optional ABC score. For example, a 120-second target allows up to
+3,300 frames instead of the 3,000 allowed by `duration_sec=120`.
+
+Natural duration follows the idea in
+[ACE Music V1 Flash's audio.cpp patch](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/122a39098aa0854cdb6e2b439d959b79a4b018d7/src/tools/audiocpp/natural-duration.patch).
 
 ## Session Options (use with `--session-option`)
 
