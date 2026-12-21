@@ -669,6 +669,9 @@ if ($isCudaPreset -and $arch -ne "") {
     $configureArgs += @("-U", "CMAKE_CUDA_ARCHITECTURES")
 }
 
+if ($DeploymentBuild -and $Target -eq "audiocpp_server" -and $CpuArch -eq "all-variants") {
+    $configureArgs += @("--fresh", "-DGGML_CUDA_NCCL=OFF")
+}
 Invoke-Checked $cmake $configureArgs
 Assert-OpenMpConfigured $buildDir
 
