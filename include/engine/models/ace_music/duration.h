@@ -11,6 +11,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__APPLE__) || defined(ACE_MUSIC_TEST_PORTABLE_SECONDS)
+#include <locale>
+#include <sstream>
+#endif
+
 namespace engine::models::ace_music {
 
 struct DurationPolicy {
@@ -33,11 +38,21 @@ struct DurationPolicy {
         if (text.empty())
             return std::nullopt;
         double value;
+#if defined(__APPLE__) || defined(ACE_MUSIC_TEST_PORTABLE_SECONDS)
+        if (text.front() == '+' || text.find_first_not_of("0123456789.eE+-") != std::string_view::npos)
+            return std::nullopt;
+        std::istringstream input{std::string(text)};
+        input.imbue(std::locale::classic());
+        if (!(input >> std::noskipws >> value) || !input.eof() || !std::isfinite(value) ||
+            value < .08 || value > 600)
+            return std::nullopt;
+#else
         const auto end = text.data() + text.size();
         const auto parsed = std::from_chars(text.data(), end, value);
         if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(value) ||
             value < .08 || value > 600)
             return std::nullopt;
+#endif
         return value;
     }
 

@@ -25,8 +25,17 @@ int main() {
     }
     expect_invalid([] { DurationPolicy::validate_presence({{"natural_duration", "true"}}, {{"max_duration_sec", {}}}); });
     expect_invalid([] { DurationPolicy::validate_presence({{"natural_duration", "true"}, {"target_duration_sec", ""}}); });
-    for (const auto invalid : {"", " ", "nan", "inf", "4.2s", ".079", "600.1"})
+    for (const auto invalid : {"", " ", " 4", "4 ", "\t4", "4\n", "nan", "inf", "4.2s", ".079", "600.1",
+                               "0x1p2", "4,2", "-4", "1e9999", "1e", "1e+", "1E-", "4.2.1"})
         assert(!DurationPolicy::parse_seconds(invalid));
+    assert(!DurationPolicy::parse_seconds(std::string_view("4\0.2", 4)));
+    assert(DurationPolicy::parse_seconds(std::string_view("4.29s", 3)) == 4.2);
+    assert(DurationPolicy::parse_seconds(".08") == .08);
+    assert(DurationPolicy::parse_seconds("600") == 600);
+    assert(DurationPolicy::parse_seconds("4.") == 4);
+    assert(DurationPolicy::parse_seconds("1.5e+2") == 150);
+    assert(DurationPolicy::parse_seconds("8E-2") == .08);
+    assert(DurationPolicy::parse_seconds("119.99999999999999") == std::nextafter(120., 0.));
     const auto defaults = DurationPolicy::select(false, {}, {}, {});
     assert(defaults.seconds == 30 && defaults.music_limit(100, 256) == 750);
     assert(defaults.needs_correction("", "30"));
