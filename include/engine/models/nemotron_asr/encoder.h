@@ -27,6 +27,14 @@ struct NemotronEncoderStreamState {
     bool first_chunk = true;
     bool backend_cache_valid = false;
     const void * backend_cache_owner = nullptr;
+    bool padded_tail = false;
+    size_t hidden_readback_bytes = 0;  // Last pre-prompt transfer; zero for projected streams.
+};
+
+// Request the last Conformer layer, before prompt conditioning. A short
+// encoded prefix is terminal: the backend caches also contain the padding.
+struct NemotronHiddenChunk {
+    int64_t valid_frames;
 };
 
 // One speaker's cache-aware stream in NeMo's pad_and_drop_preencoded layout
@@ -58,6 +66,11 @@ public:
         int64_t prompt_id,
         int64_t lookahead_tokens,
         NemotronEncoderStreamState & state);
+    NemotronEncodedAudio encode_stream_chunk(
+        const NemotronFrontendFeatures & features,
+        NemotronHiddenChunk hidden,
+        int64_t lookahead_tokens,
+        NemotronEncoderStreamState & state);
     // One pad_and_drop step for several speakers in one graph (batch = rows). Each row
     // holds pre-encode cache frames followed by the new frames; the subsampling runs
     // statelessly over all of them and the first drop_extra_pre_encoded encoder frames
@@ -80,7 +93,14 @@ private:
         int64_t prefix_frames,
         bool first_chunk,
         bool raw_cache = false,
-        int64_t rows = 1);
+        int64_t rows = 1,
+        bool hidden_output = false);
+    NemotronEncodedAudio run_stream_chunk(
+        const NemotronFrontendFeatures & features,
+        int64_t prompt_id,
+        int64_t lookahead_tokens,
+        NemotronEncoderStreamState & state,
+        const NemotronHiddenChunk * hidden);
     const std::vector<float> & relative_positional_encoding(int64_t frames);
 
     std::shared_ptr<const NemotronASRAssets> assets_;

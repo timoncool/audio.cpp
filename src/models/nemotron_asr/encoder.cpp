@@ -527,6 +527,7 @@ struct NemotronFastConformerEncoderRuntime::Graph {
     bool streaming = false;
     bool first_chunk = false;
     bool raw_cache = false;
+    bool hidden_output = false;
     int64_t rows = 1;
     // raw_cache: per-row 1D views of the cache inputs and next-cache outputs, so a
     // speaker's caches copy device-to-device into and out of its row.
@@ -793,7 +794,8 @@ NemotronFastConformerEncoderRuntime::Graph & NemotronFastConformerEncoderRuntime
     int64_t prefix_frames,
     bool first_chunk,
     bool raw_cache,
-    int64_t rows) {
+    int64_t rows,
+    bool hidden_output) {
     if (input_frames <= 0 || feature_dim <= 0 || prefix_frames < 0 || rows <= 0 || (rows > 1 && !raw_cache)) {
         throw std::runtime_error("Nemotron ASR streaming encoder graph requires valid input shape");
     }
@@ -809,6 +811,7 @@ NemotronFastConformerEncoderRuntime::Graph & NemotronFastConformerEncoderRuntime
             graph_slot->prefix_frames == prefix_capacity &&
             graph_slot->first_chunk == first_chunk &&
             graph_slot->raw_cache == raw_cache &&
+            graph_slot->hidden_output == hidden_output &&
             graph_slot->rows == rows) {
             debug::timing_log_scalar("nemotron_asr.encoder.stream.graph_rebuild_ms", 0.0);
             debug::trace_log_scalar("nemotron_asr.encoder.stream.graph_cache_hit", true);
@@ -872,6 +875,7 @@ NemotronFastConformerEncoderRuntime::Graph & NemotronFastConformerEncoderRuntime
     graph->streaming = true;
     graph->first_chunk = first_chunk;
     graph->raw_cache = raw_cache;
+    graph->hidden_output = hidden_output;
     graph->rows = rows;
     graph->backend = execution_context_->backend();
     ggml_init_params params{graph_arena_bytes_, nullptr, true};
@@ -901,9 +905,13 @@ NemotronFastConformerEncoderRuntime::Graph & NemotronFastConformerEncoderRuntime
         ctx, GGML_TYPE_F32,
         rows == 1 ? engine::core::TensorShape::from_dims({encoded_frames, key_frames})
                   : engine::core::TensorShape::from_dims({rows, 1, encoded_frames, key_frames}));
-    graph->prompt = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({rows, encoded_frames, config.num_prompts}));
+    if (!hidden_output) {
+        graph->prompt = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({rows, encoded_frames, config.num_prompts}));
+        ggml_set_input(graph->prompt.tensor);
+        ggml_set_output(graph->prompt.tensor);
+    }
     graph->pos_emb = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, 2 * key_frames - 1, enc.hidden_size}));
-    for (auto * tensor : {graph->mask1.tensor, graph->mask2.tensor, graph->mask3.tensor, graph->keep_mask.tensor, graph->attention_mask.tensor, graph->prompt.tensor, graph->pos_emb.tensor}) {
+    for (auto * tensor : {graph->mask1.tensor, graph->mask2.tensor, graph->mask3.tensor, graph->keep_mask.tensor, graph->attention_mask.tensor, graph->pos_emb.tensor}) {
         ggml_set_input(tensor);
         ggml_set_output(tensor);
     }
@@ -1035,14 +1043,23 @@ NemotronFastConformerEncoderRuntime::Graph & NemotronFastConformerEncoderRuntime
         ggml_set_output(graph->next_conv_cache.back().tensor);
     }
 
-    x = engine::modules::ConcatModule({2}).build(ctx, x, graph->prompt);
-    x = engine::modules::LinearModule({enc.hidden_size + config.num_prompts, config.prompt_intermediate_size, true})
-            .build(ctx, x, weights.prompt_linear1);
-    x = engine::modules::ReluModule().build(ctx, x);
-    x = engine::modules::LinearModule({config.prompt_intermediate_size, enc.hidden_size, true})
-            .build(ctx, x, weights.prompt_linear2);
-    graph->output = engine::modules::LinearModule({enc.hidden_size, config.decoder_hidden_size, true})
-                        .build(ctx, x, weights.encoder_projector);
+    if (hidden_output) {
+        if (x.shape.rank != 3 || x.shape.dims[1] != encoded_frames || x.shape.dims[2] != enc.hidden_size ||
+            x.tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(x.tensor)) {
+            throw std::runtime_error("Nemotron streaming hidden output layout mismatch");
+        }
+        graph->output = x;
+        ggml_set_output(x.tensor);
+    } else {
+        x = engine::modules::ConcatModule({2}).build(ctx, x, graph->prompt);
+        x = engine::modules::LinearModule({enc.hidden_size + config.num_prompts, config.prompt_intermediate_size, true})
+                .build(ctx, x, weights.prompt_linear1);
+        x = engine::modules::ReluModule().build(ctx, x);
+        x = engine::modules::LinearModule({config.prompt_intermediate_size, enc.hidden_size, true})
+                .build(ctx, x, weights.prompt_linear2);
+        graph->output = engine::modules::LinearModule({enc.hidden_size, config.decoder_hidden_size, true})
+                            .build(ctx, x, weights.encoder_projector);
+    }
 
     graph->graph = ggml_new_graph_custom(graph->ggml, kEncoderGraphNodes, false);
     ggml_build_forward_expand(graph->graph, graph->output.tensor);
@@ -1249,14 +1266,36 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
     int64_t prompt_id,
     int64_t lookahead_tokens,
     NemotronEncoderStreamState & state) {
+    return run_stream_chunk(features, prompt_id, lookahead_tokens, state, nullptr);
+}
+
+NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
+    const NemotronFrontendFeatures & features,
+    NemotronHiddenChunk hidden,
+    int64_t lookahead_tokens,
+    NemotronEncoderStreamState & state) {
+    return run_stream_chunk(features, 0, lookahead_tokens, state, &hidden);
+}
+
+NemotronEncodedAudio NemotronFastConformerEncoderRuntime::run_stream_chunk(
+    const NemotronFrontendFeatures & features,
+    int64_t prompt_id,
+    int64_t lookahead_tokens,
+    NemotronEncoderStreamState & state,
+    const NemotronHiddenChunk * hidden) {
     if (features.frames <= 0 || features.feature_dim <= 0) {
         throw std::runtime_error("Nemotron ASR streaming encoder requires positive frontend shape");
     }
-    if (prompt_id < 0 || prompt_id >= assets_->config.num_prompts) {
+    if (hidden && (features.feature_dim != assets_->config.frontend.feature_size ||
+                   features.values.size() / features.feature_dim != static_cast<size_t>(features.frames) ||
+                   features.values.size() % features.feature_dim != 0)) {
+        throw std::runtime_error("Nemotron streaming hidden input shape mismatch");
+    }
+    if (!hidden && (prompt_id < 0 || prompt_id >= assets_->config.num_prompts)) {
         throw std::runtime_error("Nemotron ASR prompt id is out of range");
     }
+    if (state.padded_tail) throw std::runtime_error("Nemotron streaming cache contains a padded tail");
     const auto wall_start = Clock::now();
-    auto & graph = ensure_stream_graph(features.frames, features.feature_dim, lookahead_tokens, state.attention_cached_frames, state.first_chunk);
     const auto & enc = assets_->config.encoder;
     Graph * backend_cache_source = nullptr;
     if (state.backend_cache_valid) {
@@ -1269,6 +1308,15 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
         if (backend_cache_source == nullptr) {
             throw std::runtime_error("Nemotron ASR streaming backend cache owner is no longer available");
         }
+        if (backend_cache_source->hidden_output != (hidden != nullptr)) {
+            throw std::runtime_error("Nemotron streaming cache output mode mismatch");
+        }
+    }
+    auto & graph = ensure_stream_graph(features.frames, features.feature_dim, lookahead_tokens,
+                                      state.attention_cached_frames, state.first_chunk, false, 1, hidden != nullptr);
+    const int64_t valid_frames = hidden ? hidden->valid_frames : graph.encoded_frames;
+    if (valid_frames <= 0 || valid_frames > graph.encoded_frames) {
+        throw std::runtime_error("Nemotron streaming valid_frames out of range");
     }
     const bool use_same_backend_cache = backend_cache_source == &graph;
     const bool use_cross_backend_cache = backend_cache_source != nullptr && backend_cache_source != &graph;
@@ -1307,7 +1355,7 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
         write_zeros(graph.subsampling_cache2);
     }
 
-    if (!graph.stream_static_inputs_valid || graph.stream_static_prompt_id != prompt_id) {
+    if (!hidden && (!graph.stream_static_inputs_valid || graph.stream_static_prompt_id != prompt_id)) {
         prompt_scratch_ = prompt_one_hot(graph.encoded_frames, assets_->config.num_prompts, prompt_id);
         engine::core::write_tensor_f32(graph.prompt, prompt_scratch_);
         graph.stream_static_inputs_valid = true;
@@ -1368,6 +1416,13 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
         state.attention_seen_frames - state.attention_cached_frames,
         enc.sliding_window - 1,
         lookahead_tokens);
+    if (valid_frames < graph.encoded_frames) {
+        const auto stride = graph.prefix_frames + graph.encoded_frames;
+        for (int64_t row = 0; row < graph.encoded_frames; ++row) {
+            auto end = attention_mask_scratch_.begin() + (row + 1) * stride;
+            std::fill(end - (graph.encoded_frames - valid_frames), end, -1.0e9f);
+        }
+    }
     engine::core::write_tensor_f32(graph.attention_mask, attention_mask_scratch_);
     debug::timing_log_scalar(
         "nemotron_asr.encoder.stream.cache_transfer_ms",
@@ -1382,8 +1437,16 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
         throw std::runtime_error("Nemotron ASR streaming encoder graph compute failed");
     }
 
-    engine::core::read_tensor_f32_into(graph.output.tensor, output_scratch_);
-    state.attention_seen_frames += graph.encoded_frames;
+    NemotronEncodedAudio out;
+    if (hidden) {
+        out.values.resize(static_cast<size_t>(valid_frames * enc.hidden_size));
+        state.hidden_readback_bytes = out.values.size() * sizeof(float);
+        ggml_backend_tensor_get(graph.output.tensor, out.values.data(), 0, state.hidden_readback_bytes);
+    } else {
+        engine::core::read_tensor_f32_into(graph.output.tensor, output_scratch_);
+    }
+    state.padded_tail = valid_frames < graph.encoded_frames;
+    state.attention_seen_frames += valid_frames;
     state.attention_cached_frames = std::min<int64_t>(enc.sliding_window - 1, state.attention_seen_frames);
     state.backend_cache_valid = true;
     state.backend_cache_owner = static_cast<const void *>(&graph);
@@ -1409,11 +1472,10 @@ NemotronEncodedAudio NemotronFastConformerEncoderRuntime::encode_stream_chunk(
             graph.conv_cache[static_cast<size_t>(layer)].tensor);
     }
 
-    NemotronEncodedAudio out;
-    out.values = output_scratch_;
-    out.frames = graph.encoded_frames;
-    out.valid_frames = graph.encoded_frames;
-    out.hidden_size = graph.decoder_hidden;
+    if (!hidden) out.values = output_scratch_;
+    out.frames = valid_frames;
+    out.valid_frames = valid_frames;
+    out.hidden_size = hidden ? enc.hidden_size : graph.decoder_hidden;
     state.first_chunk = false;
     debug::timing_log_scalar("nemotron_asr.encoder.stream_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
     debug::trace_log_scalar("nemotron_asr.encoder.stream.valid_frames", out.valid_frames);
