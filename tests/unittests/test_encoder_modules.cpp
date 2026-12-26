@@ -507,7 +507,11 @@ void test_graph_optimizer_elides_metadata_nodes_without_changing_output() {
     ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
     ggml_build_forward_expand(graph, output.tensor);
 
-    const auto report = engine::runtime::optimize_graph(*graph);
+    // Safe here because the tensors are allocated without ggml_gallocr.
+    engine::runtime::GraphOptimizationOptions options;
+    options.enabled = true;
+    options.elide_metadata_only_ops = true;
+    const auto report = engine::runtime::optimize_graph(*graph, options);
     require(report.nodes_before > report.nodes_after, "graph optimizer should reduce node count");
     require(report.metadata_only_nodes_elided == 1, "graph optimizer should elide one reshape node");
 
@@ -620,6 +624,45 @@ void test_graph_optimizer_unary_broadcast_scale_matches_repeat() {
     } else {
         std::cout << "encoder_module_test: skipping cuda unary broadcast scale\n";
     }
+}
+
+void test_graph_optimizer_keeps_view_lifetimes() {
+    // Each step reads one buffer twice, directly and through a view. ggml_gallocr has to see the view, or it gives
+    // the buffer to the first reader while the view still needs it.
+    auto run_case = [](engine::runtime::GraphOptimizationBackend optimizer_backend, const std::string & label) {
+        ModuleRunner runner;
+        set_runner_backend(runner, engine::core::BackendType::Cpu);
+        ggml_context * g = runner.ctx.ggml;
+
+        auto input = runner.make_f32(engine::core::TensorShape::from_dims({8}));
+        ggml_set_input(input.tensor);
+        ggml_tensor * x = ggml_scale(g, input.tensor, 1.0f);
+        for (int step = 0; step < 3; ++step) {
+            ggml_tensor * doubled = ggml_add(g, x, x);
+            x = ggml_add(g, ggml_scale(g, doubled, 3.0f), ggml_view_1d(g, doubled, 8, 0));
+        }
+        ggml_set_output(x);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+        ggml_build_forward_expand(graph, x);
+        engine::runtime::optimize_graph(*graph, optimizer_backend, true);
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(runner.backend)), ggml_gallocr_free);
+        require(ggml_gallocr_alloc_graph(allocator.get(), graph), "allocate view lifetime graph with " + label);
+
+        const std::vector<float> values = make_patterned_f32(8, 0.3f, 1.0f);
+        engine::core::write_tensor_f32(input, values);
+        ggml_backend_graph_compute(runner.backend, graph);
+        std::vector<float> expected = values;
+        for (float & value : expected) {
+            value *= 512.0f;
+        }
+        std::vector<float> actual;
+        engine::core::read_tensor_f32_into(x, actual);
+        require_allclose(actual, expected, 1.0e-3f, "view lifetime graph with " + label);
+    };
+    run_case(engine::runtime::GraphOptimizationBackend::Cpu, "cpu options");
+    run_case(engine::runtime::GraphOptimizationBackend::Gpu, "gpu options");
 }
 
 void test_graph_optimizer_keeps_copies_that_back_views() {
@@ -1314,12 +1357,15 @@ void test_depthwise_subsampling_stage_masks() {
     require_allclose(runner.run_f32(masked), {41, 29}, 1e-6f, "subsampling earlier stage mask");
 }
 
-class AffineTestSource final : public engine::assets::TensorSource {
+class BindingTestSource final : public engine::assets::TensorSource {
 public:
     std::unordered_map<std::string, std::vector<float>> values;
+    std::unordered_map<std::string, std::vector<int64_t>> shapes;
     const std::filesystem::path & source_path() const noexcept override { return path_; }
     bool has_tensor(std::string_view name) const noexcept override { return values.count(std::string(name)) != 0; }
     engine::assets::TensorMetadata require_metadata(std::string_view name) const override {
+        const auto it = shapes.find(std::string(name));
+        if (it != shapes.end()) return {it->first, "f32", it->second};
         return {std::string(name), "f32", {static_cast<int64_t>(values.at(std::string(name)).size())}};
     }
     std::vector<engine::assets::TensorMetadata> tensors() const override {
@@ -1349,11 +1395,158 @@ private:
     std::filesystem::path path_{"affine-test"};
 };
 
+void test_mixed_storage_binding() {
+    using namespace engine;
+    using T = assets::TensorStorageType;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "mixed-binding", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"proj.weight", {1, 2}}, {"proj.bias", {1.0001f}}};
+    source.shapes["proj.weight"] = {1, 2};
+    const auto proj = modules::binding::linear_from_source(store, source, "proj", T::F16, T::F32, {2, 1, true});
+    for (const std::string suffix : {"_l0", "_l0_reverse"}) {
+        source.values["r.weight_ih" + suffix] = std::vector<float>(8, 1);
+        source.shapes["r.weight_ih" + suffix] = {4, 2};
+        source.values["r.weight_hh" + suffix] = std::vector<float>(4, 2);
+        source.shapes["r.weight_hh" + suffix] = {4, 1};
+        // Rounding each term to F16 first would erase the residual.
+        source.values["r.bias_ih" + suffix] = {1.000244140625f, 2, 3, 4};
+        source.values["r.bias_hh" + suffix] = {-1, 0, 0, suffix == "_l0" ? 1.f : -1.f};
+    }
+    const auto lstm = modules::binding::bidirectional_lstm_with_combined_bias_from_source(
+        store, source, "r", 2, 1, T::F32, T::F16);
+    store.upload();
+    require(proj.weight.type == GGML_TYPE_F16 && proj.bias->type == GGML_TYPE_F32 &&
+            core::read_tensor_float(proj.bias->tensor).at(0) == 1.0001f, "independent linear bias storage");
+    require(lstm.cells.forward.weight_ih.type == GGML_TYPE_F32 && lstm.forward_bias.type == GGML_TYPE_F16,
+            "independent LSTM bias storage");
+    require(core::read_tensor_float(lstm.forward_bias.tensor) == std::vector<float>{0.000244140625f, 2, 3, 5},
+            "forward bias sum before conversion");
+    require(core::read_tensor_float(lstm.reverse_bias.tensor) == std::vector<float>{0.000244140625f, 2, 3, 3},
+            "reverse bias sum before conversion");
+}
+
+void test_weight_norm_binding() {
+    using namespace engine;
+    namespace binding = modules::binding;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "weight-norm", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"conv.weight_v", {0.1f, 0.6f}}, {"conv.weight_g", {1}}};
+    source.shapes = {{"conv.weight_v", {1, 1, 2}}, {"conv.weight_g", {1, 1, 1}}};
+    constexpr auto type = assets::TensorStorageType::F32;
+    constexpr binding::WeightNormOptions strict{binding::WeightNormScale::Double, 0, true, true};
+    constexpr binding::WeightNormOptions clamped{binding::WeightNormScale::FloatSquaredNorm, 1e-24, false, true, /*fold_in_place=*/true};
+    const auto additive = binding::fold_conv1d_weight_norm_from_source(source, "conv", 1, 1, 2, 0.63f);
+    require(additive == std::vector<float>{0.1f, 0.6f}, "additive epsilon must not clamp the squared norm");
+    const auto normal = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false);
+    const auto precise = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, strict);
+    const auto rounded = binding::conv_transpose1d_from_source_resolving_weight_norm(
+        store, source, "conv", type, 1, 1, 2, false, clamped);
+    source.values["conv.weight_v"] = {0, 0};
+    const auto zero = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, clamped);
+    for (const auto & reason : {"zero norm", "g shape mismatch"}) {
+        bool rejected = false;
+        try {
+            binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, strict);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find(reason) != std::string::npos;
+        }
+        require(rejected, reason);
+        source.shapes["conv.weight_g"] = {1};
+    }
+    store.upload();
+    // The first coefficient distinguishes all three rounding points by one ULP.
+    std::vector<float> values;
+    core::read_tensor_f32_into(normal.weight.tensor, values);
+    require(values.at(0) == 0.16439899802207947f, "default weight norm rounding");
+    core::read_tensor_f32_into(precise.weight.tensor, values);
+    require(values.at(0) == 0.16439898312091827f, "double scale rounding");
+    core::read_tensor_f32_into(rounded.weight.tensor, values);
+    require(values.at(0) == 0.16439896821975708f, "float squared norm rounding");
+    core::read_tensor_f32_into(zero.weight.tensor, values);
+    require_allclose(values, {0, 0}, 0, "clamped zero norm");
+}
+
+void test_projection_binding() {
+    using namespace engine;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "projection", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"q.weight", {1, 2, 3, 4, 5, 6}}, {"q.bias", {7, 8, 9}},
+                     {"k.weight", {10, 11}}, {"k.bias", {12}}, {"v.weight", {13, 14}}, {"v.bias", {15}},
+                     {"out.weight", {16, 17, 18, 19, 20, 21}}};
+    source.shapes = {{"q.weight", {3, 2}}, {"k.weight", {1, 2}}, {"v.weight", {1, 2}}, {"out.weight", {2, 3}}};
+    const auto attn = modules::binding::attention_from_source(
+        store, source, "q", "k", "v", "out", assets::TensorStorageType::F32, 2, 3, 1, true, false);
+    const auto ff = modules::binding::feed_forward_from_source(
+        store, source, "q", "out", assets::TensorStorageType::F32, 2, 3, false);
+    store.upload();
+    require(!attn.out_bias && !attn.qkv_weight && !ff.fc1_bias && !ff.fc2_bias, "unexpected projection bias or packed QKV");
+    std::vector<float> values;
+    core::read_tensor_f32_into(attn.q_bias.value().tensor, values);
+    require_allclose(values, {7, 8, 9}, 0, "query bias");
+    core::read_tensor_f32_into(attn.k_weight.tensor, values);
+    require_allclose(values, {10, 11}, 0, "key weight");
+    core::read_tensor_f32_into(attn.v_weight.tensor, values);
+    require_allclose(values, {13, 14}, 0, "value weight");
+    core::read_tensor_f32_into(ff.fc2_weight.tensor, values);
+    require_allclose(values, {16, 17, 18, 19, 20, 21}, 0, "FFN output weight");
+}
+
+void test_packed_gated_and_gru_bindings() {
+    using namespace engine;
+    namespace binding = modules::binding;
+    constexpr auto f32 = assets::TensorStorageType::F32;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "binding", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {
+        {"a.qkv.weight", {1, 2, 3}}, {"a.qkv.bias", {4, 5, 6}}, {"a.proj.weight", {7}}, {"a.proj.bias", {8}},
+        {"b.in_proj_weight", {9, 10, 11}}, {"b.out_proj.weight", {12}},
+        {"m.gate_proj.weight", {13, 14}}, {"m.up_proj.weight", {15, 16}}, {"m.down_proj.weight", {17, 18}},
+        {"g.weight_ih_l1", {19, 20, 21, 22, 23, 24}}, {"g.bias_ih_l1", {25, 26, 27}},
+        {"g.weight_hh_l1", {28, 29, 30}}, {"g.bias_hh_l1", {31, 32, 33}},
+    };
+    source.shapes = {
+        {"a.qkv.weight", {3, 1}}, {"a.proj.weight", {1, 1}}, {"b.in_proj_weight", {3, 1}},
+        {"b.out_proj.weight", {1, 1}}, {"m.gate_proj.weight", {2, 1}}, {"m.up_proj.weight", {2, 1}},
+        {"m.down_proj.weight", {1, 2}}, {"g.weight_ih_l1", {3, 2}}, {"g.weight_hh_l1", {3, 1}},
+    };
+    const auto a = binding::packed_attention_from_source(
+        store, source, "a", binding::PackedAttentionNames::QkvProj, f32, 1, true);
+    const auto b = binding::packed_attention_from_source(
+        store, source, "b", binding::PackedAttentionNames::InProjOutProj, f32, 1, false);
+    const auto mlp = binding::gated_feed_forward_from_source(store, source, "m", f32, 1, 2, false);
+    const auto gru = binding::gru_cell_from_source(store, source, "g", 1, 2, 1);
+    store.upload();
+    const auto check = [](const core::TensorValue & value, const std::vector<float> & expected) {
+        std::vector<float> actual;
+        core::read_tensor_f32_into(value.tensor, actual);
+        require_allclose(actual, expected, 0, "bound projection values");
+    };
+    check(a.qkv_weight.value(), {1, 2, 3});
+    check(a.qkv_bias.value(), {4, 5, 6});
+    check(a.out_weight, {7});
+    check(a.out_bias.value(), {8});
+    require(!b.qkv_bias && !b.out_bias, "unexpected packed projection biases");
+    check(b.qkv_weight.value(), {9, 10, 11});
+    check(b.out_weight, {12});
+    check(mlp.gate_proj.weight, {13, 14});
+    check(mlp.up_proj.weight, {15, 16});
+    check(mlp.down_proj.weight, {17, 18});
+    require(gru.input_size == 2 && gru.hidden_size == 1, "wrong GRU dimensions");
+    check(gru.input.weight, {19, 20, 21, 22, 23, 24});
+    check(gru.input.bias.value(), {25, 26, 27});
+    check(gru.recurrent.weight, {28, 29, 30});
+    check(gru.recurrent.bias.value(), {31, 32, 33});
+}
+
 void test_batch_norm_eval_binding() {
     using namespace engine;
     ModuleRunner runner;
     core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "affine-test", 1024 * 1024);
-    AffineTestSource source;
+    BindingTestSource source;
     source.values = {{"bn.weight", {2, -3}}, {"bn.bias", {1, 2}},
         {"bn.running_mean", {4, -2}}, {"bn.running_var", {3, 8}}};
     auto weights = modules::binding::batch_norm_eval_from_source(store, source, "bn", 2, 1.0f);
@@ -1869,6 +2062,10 @@ int main(int argc, char ** argv) {
         test_interpolate_align_corners();
         test_glu_contiguous_gate_opt_in();
         test_depthwise_subsampling_stage_masks();
+        test_mixed_storage_binding();
+        test_weight_norm_binding();
+        test_projection_binding();
+        test_packed_gated_and_gru_bindings();
         test_batch_norm_eval_binding();
         test_feed_forward_activation_opt_in();
         test_feed_forward_precision_and_packing();
@@ -1879,6 +2076,7 @@ int main(int argc, char ** argv) {
         test_graph_optimizer_elides_metadata_nodes_without_changing_output();
         test_graph_optimizer_two_sided_broadcast_binary_matches_repeat();
         test_graph_optimizer_unary_broadcast_scale_matches_repeat();
+        test_graph_optimizer_keeps_view_lifetimes();
         test_graph_optimizer_keeps_copies_that_back_views();
         test_relative_attention_fused_qkv_matches_split_and_cached_pos();
         test_legacy_relative_position_layout();

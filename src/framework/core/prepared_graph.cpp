@@ -456,6 +456,8 @@ void PreparedGraph::validate_graphs() const {
                 ++position;
             }
         }
+        // Scratch ownership can only conflict across graphs.
+        if (graphs_.size() == 1) continue;
         std::unordered_set<const ggml_tensor *> visited;
         std::vector<const ggml_tensor *> pending;
         for (int node = 0; node < ggml_graph_n_nodes(entry.graph); ++node)
@@ -496,8 +498,13 @@ void PreparedGraph::compute(GraphId id) {
     auto & entry = *graphs_.at(id);
     if (!scheduler_ && !entry.regions.empty()) {
         for (auto & segment : entry.segments) {
-            const auto status = segment->region ? segment->region->executor->compute()
-                : compute_graph(execution_, segment->graph, segment->plan, entry.label.c_str());
+            ggml_status status;
+            if (segment->region) {
+                status = should_refuse_dispatch(execution_.backend()) ? GGML_STATUS_ABORTED
+                    : segment->region->executor->compute();
+            } else {
+                status = compute_graph(execution_, segment->graph, segment->plan, entry.label.c_str());
+            }
             if (status != GGML_STATUS_SUCCESS) throw std::runtime_error(entry.label + " graph region execution failed");
         }
         return;

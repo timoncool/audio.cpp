@@ -33,6 +33,12 @@ if (beat_this IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(beat_this_processing_test tests/beat_this/processing.cpp)
 endif()
 
+# cancellation state
+add_engine_test(cancel_state_test tests/unittests/test_cancel_state.cpp)
+
+# graph executor
+add_engine_test(graph_executor_test tests/unittests/test_graph_executor.cpp)
+
 # Bundled asset paths beside the module (default VAD model)
 add_engine_test(bundled_assets_test tests/unittests/test_bundled_assets.cpp $<TARGET_FILE_DIR:bundled_assets_test>)
 
@@ -95,6 +101,12 @@ target_compile_definitions(citrinet_tokenizer_decode_test PRIVATE
 # conv1d_pertap_fast_path
 add_engine_test(conv1d_pertap_fast_path_test tests/unittests/test_conv1d_pertap_fast_path.cpp)
 
+# col2im_channel_fast (Metal only)
+if (ENGINE_ENABLE_METAL)
+    add_engine_test(col2im_channel_fast_test tests/unittests/test_col2im_channel_fast.cpp)
+    set_tests_properties(col2im_channel_fast_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # convnext_modules
 add_engine_test(convnext_modules_test
     tests/unittests/test_convnext_modules.cpp
@@ -114,6 +126,8 @@ endif()
 
 # ctc_host_decoder
 add_engine_test(ctc_host_decoder_test tests/unittests/test_ctc_host_decoder.cpp)
+add_engine_test(hotword_decoder_test tests/unittests/test_hotword_decoder.cpp)
+audiocpp_use_utf8_codepage(hotword_decoder_test)
 
 # Synthetic CUDA operator and random-generator checks
 if (ENGINE_ENABLE_CUDA)
@@ -134,6 +148,12 @@ if (ENGINE_ENABLE_CUDA)
     target_link_libraries(torch_random_cuda_multi_device_test PRIVATE CUDA::cudart)
     set_tests_properties(torch_random_cuda_multi_device_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+# discrete_sampling
+add_engine_test(discrete_sampling_test tests/unittests/test_discrete_sampling.cpp)
+
+# decoder_write_only_cache
+add_engine_test(decoder_write_only_cache_test tests/unittests/test_decoder_write_only_cache.cpp)
 
 # device_denoiser_runtime
 add_engine_test(device_denoiser_runtime_test
@@ -180,6 +200,7 @@ add_engine_test(gated_delta_net_module_test tests/unittests/test_gated_delta_net
 
 # gguf_tensor_source
 add_engine_test(gguf_tensor_source_test tests/unittests/test_gguf_tensor_source.cpp)
+add_engine_test(studio_gguf_compat_test tests/unittests/test_studio_gguf_compat.cpp)
 
 # hf_sampler
 add_engine_test(hf_sampler_test tests/unittests/test_hf_sampler.cpp)
@@ -354,15 +375,18 @@ set_tests_properties(server_model_slots_test PROPERTIES TIMEOUT 60)
 add_executable(server_parallel_lifecycle_test tests/unittests/test_server_parallel_lifecycle.cpp)
 add_executable(server_multipart_detail_options_test tests/unittests/test_server_multipart_detail_options.cpp)
 add_executable(server_voices_test tests/unittests/test_server_voices.cpp)
+add_executable(server_client_disconnect_test tests/unittests/test_server_client_disconnect.cpp)
 add_executable(server_runtime_selection_test tests/unittests/test_server_runtime_selection.cpp)
 add_executable(server_voice_preset_test tests/unittests/test_server_voice_preset.cpp)
 add_executable(server_request_errors_test tests/unittests/test_server_request_errors.cpp)
 foreach(target IN ITEMS server_parallel_lifecycle_test server_multipart_detail_options_test
-        server_voices_test server_runtime_selection_test server_voice_preset_test server_request_errors_test)
+        server_voices_test server_runtime_selection_test server_voice_preset_test server_request_errors_test
+        server_client_disconnect_test)
     add_test(NAME ${target} COMMAND ${target})
 endforeach()
 set_tests_properties(server_parallel_lifecycle_test PROPERTIES TIMEOUT 90)
 set_tests_properties(server_multipart_detail_options_test server_voices_test server_runtime_selection_test
+    server_client_disconnect_test
     PROPERTIES TIMEOUT 60)
 
 add_engine_test(server_pcm16_encode_test tests/unittests/test_server_pcm16_encode.cpp)
@@ -370,7 +394,8 @@ add_engine_test(server_detail_stream_test tests/unittests/test_server_detail_str
 add_engine_test(server_cors_test tests/unittests/test_server_cors.cpp)
 foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test server_cors_test
         server_parallel_lifecycle_test server_multipart_detail_options_test server_voices_test
-        server_runtime_selection_test server_voice_preset_test server_request_errors_test)
+        server_runtime_selection_test server_voice_preset_test server_request_errors_test
+        server_client_disconnect_test)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/app/server
         "${AUDIOCPP_SERVER_TEST_GENERATED_DIR}"
@@ -382,7 +407,7 @@ foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test serve
 endforeach()
 foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test server_cors_test
         server_runtime_selection_test server_voice_preset_test server_request_errors_test
-        server_multipart_detail_options_test server_voices_test)
+        server_multipart_detail_options_test server_voices_test server_client_disconnect_test)
     target_link_libraries(${target} PRIVATE server_test_serial)
 endforeach()
 foreach(target IN ITEMS server_parallel_lifecycle_test server_multipart_detail_options_test server_voices_test)
@@ -522,6 +547,12 @@ add_engine_test(weight_adapter_source_test tests/unittests/test_weight_adapter_s
 
 # zipformer_modules
 add_engine_test(zipformer_modules_test tests/unittests/test_zipformer_modules.cpp)
+
+# zonos3_small: chat-format rows, generation programs, tag normalization and host sampling
+if (zonos3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(zonos3_small_prompt_test tests/zonos3_small/prompt_test.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/zonos3_small/prompt_cases.json")
+endif()
 
 # conv1d_direct: the direct Conv1d / ConvTranspose1d custom op against the ggml im2col path
 add_engine_test(conv1d_direct_test tests/unittests/test_conv1d_direct.cpp)

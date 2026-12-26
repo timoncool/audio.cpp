@@ -2241,12 +2241,25 @@ extern "C" {
         int                   d1, // dilation dimension 1
         bool                  is_2D);
 
+    enum ggml_col2im_1d_layout {
+        GGML_COL2IM_1D_LAYOUT_CHANNELS_FIRST = 0,
+        GGML_COL2IM_1D_LAYOUT_CHANNELS_LAST  = 1,
+    };
+
     GGML_API struct ggml_tensor * ggml_col2im_1d(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,   // columns [K*OC, T_in]
         int                   s0,  // stride
         int                   oc,  // output channels
         int                   p0); // crop padding
+
+    GGML_API struct ggml_tensor * ggml_col2im_1d_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,      // columns [K*OC, T_in]
+        int                   s0,     // stride
+        int                   oc,     // output channels
+        int                   p0,     // crop padding
+        enum ggml_col2im_1d_layout layout);
 
     GGML_API struct ggml_tensor * ggml_conv_1d(
             struct ggml_context * ctx,
@@ -2864,6 +2877,8 @@ extern "C" {
         GGML_FLASH_ATTN_EXT_LOWERING_DEFAULT = 0,
         // Request a 128x128 CUDA MMA tile for supported head-64 self attention with F16 keys and values.
         GGML_FLASH_ATTN_EXT_LOWERING_CUDA_TILE_128 = 1,
+        // Apply FATTN_KQ_MAX_OFFSET in Vulkan scalar and CM1 Flash Attention to raise FP16 numerator headroom.
+        GGML_FLASH_ATTN_EXT_LOWERING_VULKAN_KQ_MAX_OFFSET = 2,
     };
 
     GGML_API void ggml_flash_attn_ext_set_lowering(

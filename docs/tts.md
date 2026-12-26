@@ -76,6 +76,7 @@ For adapter loading and merged GGUF export, see the [LoRA guide](lora.md).
 | ZipVoice-Distill | `zipvoice` | `tts`, `clon` | [ZipVoice](models/zipvoice.md) |
 | ZONOS2 | `zonos2` | `tts`, `clon` | [ZONOS2](models/zonos2.md) |
 | ZONOS3-Mini | `zonos3` | `tts`, `clon` | [ZONOS3-Mini](models/zonos3.md) |
+| ZONOS3-Small | `zonos3_small` | `tts`, `clon`, `asr` | [ZONOS3-Small](models/zonos3_small.md) |
 
 This page covers speech TTS-style families. MiniMax-H3 appears here for prompt-driven dialogue audio, but it uses the generation route (`--task gen`) rather than the normal speech route (`--task tts`). Detailed route manuals live under `docs/models/` or `docs/models/` when a model needs more space.
 
@@ -246,7 +247,7 @@ audiocpp_cli --task tts --family chatterbox_turbo --model models/Chatterbox-Turb
 |---|---|---:|---|
 | `--temperature` | float | `0.8` | T3 sampling temperature. |
 | `--top-p` | float | `0.95` | T3 nucleus sampling limit. |
-| `top_k` (session option) | integer | `1000` | T3 top-k sampling limit. |
+| `--request-option top_k` | integer | `1000` | T3 top-k sampling limit. |
 | `--repetition-penalty` | float | `1.2` | T3 repetition penalty. |
 | `--max-tokens` | integer | `1000` | Maximum generated T3 tokens. |
 
@@ -904,6 +905,11 @@ audiocpp_cli --task tts --family supertonic --model /path/to/supertonic-3 --back
 The legacy request name `speaking_rate` remains accepted for `speed`. Use only
 one name for each request control.
 
+On the CPU backend the ConvNeXt GELUs use the vectorized erf
+(`ggml_gelu_erf_approx`) instead of the scalar `erff` loop; other backends keep
+exact erf. Both are within about one ulp of the true erf, but the last bits
+differ, so CPU output is not byte-identical to the scalar path.
+
 ### Q8_0 Package
 
 A Q8_0 package can be made from the F16 package. Every tensor keeps its F16
@@ -1095,6 +1101,10 @@ audiocpp_cli --task tts --family voxcpm1 --model models/VoxCPM1-GGUF/voxcpm-0.5b
 | `--voice-ref` | WAV path | not set | Reference speaker audio. |
 | `--reference-text` | text | empty string | Transcript for the reference audio (clone prompting). |
 | `--mode` | `offline`, `streaming` | `offline` | Full-output or streaming run mode; streaming requires `retry_badcase=false`. |
+| `--session-option voxcpm1.vae_tile_frames=128` | integer >= 0 | `0` | Tile offline waveform decoding with automatic left context. Zero disables tiling. Incremental streaming uses its own convolution history. |
+| `--session-option voxcpm1.vae_tile_overlap_frames=32` | integer >= 0 | `automatic` | Left context for causal decoding. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
+| `--session-option voxcpm1.vae_encode_tile_frames=32` | integer >= 0 | `0` | Retained latent frames per reference or prompt encoder tile. **Keep `0` to reproduce untiled results.** Smaller tiles can reduce encoder memory but repeat more computation. Rounding differences in the encoded voice can change the generated speech and its duration even with the same seed. |
+| `--session-option voxcpm1.vae_encode_tile_overlap_frames=32` | integer >= 0 | `automatic` | Left context for each encoder tile. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
 | `--session-option voxcpm1.mem_saver=true\|false` | bool | `false` | Use tighter graph workspaces and release MiniCPM/AudioVAE request graphs after completion to reduce resident VRAM. |
 | `--session-option voxcpm1.prompt_cache_slots=<n>` | integer | `1` | Prompt and prompt-audio embedding cache slots. Set to `0` to disable prompt caching. |
 | `--max-tokens` | integer | `4096` | Maximum generated AR tokens. |
@@ -1199,7 +1209,10 @@ combinations in a session.
 | `voxcpm2.audiovae_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | not set | AudioVAE weight storage; defaults independently to native, not the shared weight_type. |
 | `voxcpm2.prompt_cache_slots` | integer >= 0 | `1` | Cached encoded prompt slots; zero disables reuse. |
 | `voxcpm2.mem_saver` | bool | `true` | Release staged runtime graphs. |
-| `voxcpm2.audiovae_tile_frames` | integer >= 0 | `0` | Opt-in causal AudioVAE tiling; zero preserves full decoding. Set 128 to reduce decoder memory, at the cost of repeated context computation that can slow CPU decoding. |
+| `voxcpm2.vae_tile_frames` | integer >= 0 | `0` | Decode in latent-frame tiles with automatic left context. Try `128` to reduce peak decoder memory. Zero disables tiling. The previous name `voxcpm2.audiovae_tile_frames` is also accepted. |
+| `voxcpm2.vae_tile_overlap_frames` | integer >= 0 | `automatic` | Left context for causal decoding. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
+| `voxcpm2.vae_encode_tile_frames` | integer >= 0 | `0` | Retained latent frames per reference or prompt encoder tile. **Keep `0` to reproduce untiled results.** Smaller tiles can reduce encoder memory but repeat more computation. Rounding differences in the encoded voice can change the generated speech and its duration even with the same seed. |
+| `voxcpm2.vae_encode_tile_overlap_frames` | integer >= 0 | `automatic` | Left context for each encoder tile. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
 | `voxcpm2.perf_mode` | `off`, `cuda_perf` | `off` | `cuda_perf` packs QKV and gate/up projections using their existing weight dtype. May change numerical results and generated audio; `off` preserves standard execution. |
 | `voxcpm2.lora` | directory or checkpoint file | not set | Native LoRA weights with adjacent `lora_config.json`; merged at session creation without changing the AudioVAE. |
 | `voxcpm2.lora_scale` | finite float | `1` | Multiplier for the adapter's configured alpha/r scaling. |

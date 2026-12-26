@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/framework/decoders/hotword_decoder.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/audio/nemo_mel_frontend.h"
 #include "engine/framework/core/backend_weight_store.h"
@@ -9,6 +10,9 @@
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/tokenizers/hf_tokenizer_json.h"
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <tuple>
 #include <functional>
 
@@ -24,12 +28,26 @@ struct Config {
     std::vector<int64_t> boundary_dilations;
 };
 
+inline constexpr auto kHotwords = [] {
+    decoders::HotwordConfig config;
+    config.default_score = 3;
+    config.max_score = 10;
+    config.max_terms = 512;
+    config.max_input_bytes = 65536;
+    config.skip_disabled_input = true;
+    config.spoken_aliases = false;
+    config.min_start_chars = 2;
+    config.continuation_multiplier = 2;
+    return config;
+}();
+
 struct Assets {
     assets::ResourceBundle resources;
     std::shared_ptr<const assets::TensorSource> source;
     Config config;
     std::shared_ptr<tokenizers::HuggingFaceTokenizerJson> tokenizer;
     std::shared_ptr<const audio::NemoMelFrontend> frontend;
+    std::optional<decoders::HotwordDecoder> hotwords;
     std::vector<int32_t> prompt(const std::string & language, const std::string & transcript_mode) const;
 };
 
@@ -108,13 +126,14 @@ public:
     ~Pipeline();
     std::vector<int32_t> transcribe(const std::vector<float> & samples,
         const std::vector<int32_t> & prompt, int64_t max_tokens, AlignmentLogits * alignment = nullptr,
-        int64_t num_beams = 1, float length_penalty = 1.0f);
+        int64_t num_beams = 1, float length_penalty = 1.0f, const decoders::HotwordBias * hotwords = nullptr);
     struct BatchItem {
         std::vector<float> samples;
         std::vector<int32_t> prompt;
         int64_t max_tokens = 512;
         float length_penalty = 1.0f;
         bool timestamps = false; // Transcription only; explicit alignment always returns logits.
+        std::shared_ptr<const decoders::HotwordBias> hotwords;
     };
     // All rows share a beam count; prompts, valid audio lengths and token limits are independent.
     void transcribe_batch(const std::vector<BatchItem> & items, int64_t num_beams,
@@ -132,7 +151,8 @@ private:
     Graphs & encode_batch(const std::vector<BatchItem> & items, int64_t num_beams, int64_t capacity, bool decode);
     std::vector<AlignmentLogits> read_batch_alignment(Graphs & graph, const std::vector<BatchItem> & items, bool decode);
     std::vector<int32_t> beam_transcribe(const std::vector<float> & samples, const std::vector<int32_t> & prompt,
-        int64_t max_tokens, int64_t num_beams, float length_penalty, AlignmentLogits * alignment);
+        int64_t max_tokens, int64_t num_beams, float length_penalty, AlignmentLogits * alignment,
+        const decoders::HotwordBias * hotwords);
     const Assets & assets_;
     const Weights & weights_;
     core::ExecutionContext & execution_;

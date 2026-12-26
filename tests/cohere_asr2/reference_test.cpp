@@ -375,6 +375,45 @@ int main(int argc, char ** argv) {
             debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
             return 0;
         }
+        if (minitts::cli::has_arg(argc, argv, "--check-hotwords")) {
+            const auto started = std::chrono::steady_clock::now();
+            const auto prompt = a->prompt(minitts::cli::find_arg(argc, argv, "--language").value_or("en"), "verbatim");
+            const auto max_tokens = std::stoll(minitts::cli::find_arg(argc, argv, "--max-tokens").value_or("512"));
+            runtime::TaskRequest request;
+            request.options["hotwords"] = minitts::cli::find_arg(argc, argv, "--hotwords").value_or("Tailscale,GGUF");
+            request.options["hotwords_score"] = minitts::cli::find_arg(argc, argv, "--hotwords-score").value_or("3");
+            const auto policy = a->hotwords->prepare(request);
+            if (!policy) throw std::runtime_error("No usable hotwords for reference test");
+            request.options["hotwords_score"] = "0";
+            const auto disabled = a->hotwords->prepare(request);
+            const auto baseline = pipeline.transcribe(wav.samples, prompt, max_tokens);
+            if (pipeline.transcribe(wav.samples, prompt, max_tokens, nullptr, 1, 1.0f, disabled.get()) != baseline)
+                throw std::runtime_error("Disabled hotwords changed greedy token IDs");
+            const auto greedy = pipeline.transcribe(wav.samples, prompt, max_tokens, nullptr, 1, 1.0f, policy.get());
+            const auto beam = pipeline.transcribe(wav.samples, prompt, max_tokens, nullptr, 4, 1.0f, policy.get());
+            const auto greedy_text = a->tokenizer->decode_ids(greedy);
+            const auto beam_text = a->tokenizer->decode_ids(beam);
+            std::cout << "hotwords.baseline=\"" << a->tokenizer->decode_ids(baseline) << "\"\n"
+                      << "hotwords.greedy=\"" << greedy_text << "\"\n"
+                      << "hotwords.beam=\"" << beam_text << "\"\n";
+            if (const auto expect = minitts::cli::find_arg(argc, argv, "--hotwords-expect")) {
+                if (greedy_text.find(*expect) == std::string::npos || beam_text.find(*expect) == std::string::npos)
+                    throw std::runtime_error("Biased decoding did not produce the expected hotword text: " + *expect);
+            }
+            if (minitts::cli::has_arg(argc, argv, "--check-hotword-control")) {
+                const auto other = audio::read_wav_f32(std::filesystem::path(minitts::cli::find_arg(argc, argv, "--other-audio").value()));
+                if (other.sample_rate != 16000 || other.channels != 1)
+                    throw std::runtime_error("Hotword control audio must be mono 16 kHz");
+                const auto control_baseline = pipeline.transcribe(other.samples, prompt, max_tokens);
+                if (pipeline.transcribe(other.samples, prompt, max_tokens, nullptr, 1, 1.0f, policy.get()) != control_baseline ||
+                    pipeline.transcribe(other.samples, prompt, max_tokens, nullptr, 4, 1.0f, policy.get()) !=
+                        pipeline.transcribe(other.samples, prompt, max_tokens, nullptr, 4, 1.0f, nullptr))
+                    throw std::runtime_error("Hotwords changed a recording that contains none of its terms");
+                std::cout << "hotwords.control_unchanged=\"" << a->tokenizer->decode_ids(control_baseline) << "\"\n";
+            }
+            debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
+            return 0;
+        }
         if (const auto alignment_reference = minitts::cli::find_arg(argc, argv, "--alignment-reference")) {
             const auto ref = assets::open_tensor_source(*alignment_reference);
             const auto mask = ref->require_f32("attention_mask");

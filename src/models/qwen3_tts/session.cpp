@@ -1,5 +1,6 @@
 #include "engine/models/qwen3_tts/session.h"
 
+#include "../../framework/assets/studio_gguf_compat.h"
 #include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/rknn/engine.h"
@@ -498,6 +499,9 @@ Qwen3TTSSession::Qwen3TTSSession(
         throw std::runtime_error("Qwen3 custom voice model only supports the Tts task");
     }
     if (assets_->config.variant == Qwen3TTSVariant::Base) {
+        const auto encoder_config = engine::assets::studio_gguf::encoder_config(
+            assets_->qwentts_cpp, decoder_config.num_quantizers,
+            [this] { return assets_->resources.parse_json("speech_tokenizer_config"); });
         speech_encoder_ = std::make_unique<codecs::Qwen3SpeechTokenizerEncoderRuntime>(
             assets_->speech_tokenizer_weights,
             voice_prompt_context_,
@@ -505,7 +509,8 @@ Qwen3TTSSession::Qwen3TTSSession(
             speech_encoder_weight_storage_type_,
             conv_weight_storage_type_,
             core::resolve_flash_attention(voice_prompt_context_.backend(), 64,
-                perf.attention.value_or(core::AttentionPreference::Eager)));
+                perf.attention.value_or(core::AttentionPreference::Eager)),
+            encoder_config);
         speaker_encoder_ = std::make_unique<Qwen3TTSEcapaTdnnEncoderRuntime>(
             assets_,
             voice_prompt_context_,

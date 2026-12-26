@@ -88,6 +88,8 @@ struct DecoderAttentionPolicy {
     // Return the prefix+new K/V concatenation the attention already built. Off
     // by default: callers that feed it back would otherwise rebuild it.
     bool prefix_state_returns_full_kv = false;
+    // Apply FATTN_KQ_MAX_OFFSET in Vulkan scalar/CM1 Flash Attention to raise FP16 numerator headroom.
+    bool vulkan_kq_max_offset = false;
 };
 
 struct DecoderStaticCachePolicy {
@@ -211,9 +213,27 @@ public:
         const core::TensorValue & cache_slot,
         const core::TensorValue & attention_mask) const;
 
+    // Builds only the static-cache write for a layer whose hidden output has
+    // no consumer, expanding the cache update tensors into the graph.
+    void build_with_static_cache_write_only(
+        core::ModuleBuildContext & ctx,
+        ggml_cgraph * graph,
+        const core::TensorValue & input,
+        const core::TensorValue & positions,
+        const DecoderLayerWeights & weights,
+        const core::TensorValue & cache_key,
+        const core::TensorValue & cache_value,
+        const std::optional<core::TensorValue> & cache_slot) const;
+
     static const core::ModuleSchema & static_schema() noexcept;
 
 private:
+    enum class StaticCacheBuildMode {
+        Tail,
+        Block,
+        WriteOnly,
+    };
+
     DecoderLayerOutputs build_static_cache_impl(
         core::ModuleBuildContext & ctx,
         ggml_cgraph * graph,
@@ -223,8 +243,8 @@ private:
         const core::TensorValue & cache_key,
         const core::TensorValue & cache_value,
         const std::optional<core::TensorValue> & cache_slot,
-        const core::TensorValue & attention_mask,
-        bool block) const;
+        const core::TensorValue * attention_mask,
+        StaticCacheBuildMode mode) const;
     DecoderLayerConfig config_;
 };
 

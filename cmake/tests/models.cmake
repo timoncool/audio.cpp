@@ -38,6 +38,25 @@ if (AUDIOCPP_CHOTU_ORT_ROOT)
     endif()
 endif()
 
+if (neutts_mini IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(neutts_mini_voice_test tests/neutts_mini/test_voice.cpp)
+    target_sources(neutts_mini_voice_test PRIVATE
+        src/models/neutts_mini/assets.cpp
+        src/models/neutts_mini/codec.cpp
+        src/models/neutts_mini/frontend.cpp
+        src/models/neutts_mini/generator.cpp)
+endif()
+
+if (voxtream3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(voxtream3_test tests/voxtream3/test_voxtream3.cpp)
+    target_include_directories(voxtream3_test PRIVATE external/utf8proc)
+    target_sources(voxtream3_test PRIVATE
+        src/community_models/voxtream3/phonemes.cpp
+        src/community_models/voxtream3/llama3_decoder.cpp
+        src/community_models/voxtream3/codec.cpp
+        src/community_models/voxtream3/speaker.cpp)
+endif()
+
 # Haru checkpoint-level parity and conversation probes use the normal model objects.
 if (haru IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(haru_meanflow_parity tests/haru/meanflow_parity.cpp)
@@ -49,14 +68,15 @@ if (haru IN_LIST AUDIOCPP_LINKED_MODELS)
 endif()
 
 # Checkpoint-dependent framework runtimes; invokes no model session.
-add_engine_test_target(framework_encoder_lifecycle_test tests/codecs/encoder_lifecycle.cpp)
+add_engine_test_target(framework_encoder_lifecycle_test tests/runtimes/runtime_lifecycle.cpp)
 target_sources(framework_encoder_lifecycle_test PRIVATE app/cli/args.cpp)
 target_include_directories(framework_encoder_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-if (neutts IN_LIST AUDIOCPP_LINKED_MODELS)
-    add_engine_test_target(fsq_codec_lifecycle_test tests/neutts/codec_lifecycle.cpp)
-    target_sources(fsq_codec_lifecycle_test PRIVATE app/cli/args.cpp)
-    target_include_directories(fsq_codec_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-endif()
+foreach(adapter IN ITEMS piper_tts inflect_v2 vibevoice neutts irodori_tts pocket_tts_small longcat_audiodit2 voxcpm1 voxcpm2 mira_tts)
+    if (adapter IN_LIST AUDIOCPP_LINKED_MODELS)
+        string(TOUPPER "${adapter}" adapter_name)
+        target_compile_definitions(framework_encoder_lifecycle_test PRIVATE "LIFECYCLE_${adapter_name}")
+    endif()
+endforeach()
 
 # qwen_audio_jev
 if (qwen_audio_jev IN_LIST AUDIOCPP_LINKED_MODELS)
@@ -235,6 +255,20 @@ if (AUDIOCPP_BUILD_C_API)
             COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:audiocpp_c_api_path_test>"
             "${AUDIOCPP_C_API_LAYOUT_DIR}/$<TARGET_FILE_NAME:audiocpp_c_api_path_test>")
     endif()
+    find_package(Threads REQUIRED)
+    add_executable(audiocpp_c_api_cancel_test tests/capi/cancel_test.c)
+    target_link_libraries(audiocpp_c_api_cancel_test PRIVATE audiocpp Threads::Threads)
+    set_target_properties(audiocpp_c_api_cancel_test PROPERTIES C_STANDARD 99)
+    add_test(NAME audiocpp_c_api_cancel
+        COMMAND audiocpp_c_api_cancel_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/framework/models/marblenet_vad"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/resources/sample_16k.wav"
+        "cpu" "1" "150" "100")
+    add_test(NAME audiocpp_c_api_cancel_silero
+        COMMAND audiocpp_c_api_cancel_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/framework/models/silero_vad"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/resources/sample_16k.wav"
+        "cpu" "1" "150" "100")
 endif()
 
 # causal_decoder_chunked_prefill
@@ -380,6 +414,7 @@ if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(fish_codes_parity_probe tests/fish_audio/fish_codes_parity_probe.cpp)
     set(AUDIOCPP_FISH_AUDIO_TEST_MODEL "" CACHE FILEPATH "Local Fish Audio S2 GGUF for the native batching test")
     add_engine_test_target(fish_audio_batch_test tests/fish_audio/batch_test.cpp)
+    add_engine_test_target(fish_dac_metal_parity_test tests/fish_audio/codec_metal_parity_test.cpp)
     # Wraps cudaMalloc/cudaFree at link time, so it needs GNU-style --wrap and ggml-cuda linked into the test.
     set(AUDIOCPP_FISH_BATCH_ALLOC_TEST OFF)
     if (ENGINE_ENABLE_CUDA AND NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -399,6 +434,10 @@ if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
                 --voice-ref "${CMAKE_CURRENT_SOURCE_DIR}/assets/resources/b.wav"
                 --reference-text "Some call me nature. Others call me Mother Nature. I have been here for over four and a half billion years.")
         endif()
+        add_test(NAME fish_dac_metal_parity COMMAND fish_dac_metal_parity_test
+            --model "${AUDIOCPP_FISH_AUDIO_TEST_MODEL}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(fish_dac_metal_parity PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 300)
     endif()
 endif()
 
@@ -748,12 +787,6 @@ if (irodori_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(irodori_codepoint_frontend_probe tests/irodori_tts/codepoint_frontend.cpp)
     target_link_libraries(irodori_codepoint_frontend_probe PRIVATE utf8proc_vendor)
     audiocpp_use_utf8_codepage(irodori_codepoint_frontend_probe)
-    add_engine_test_target(modernbert_lifecycle_test tests/irodori_tts/modernbert_lifecycle.cpp)
-    target_sources(modernbert_lifecycle_test PRIVATE app/cli/args.cpp)
-    target_include_directories(modernbert_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    add_engine_test_target(semantic_dac_vae_lifecycle_test tests/codecs/semantic_dac_vae_lifecycle.cpp)
-    target_sources(semantic_dac_vae_lifecycle_test PRIVATE app/cli/args.cpp)
-    target_include_directories(semantic_dac_vae_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_executable(irodori_schedule_test tests/irodori_tts/test_schedule.cpp)
     target_link_libraries(irodori_schedule_test PRIVATE engine_runtime ggml)
     add_test(NAME irodori_schedule_test COMMAND irodori_schedule_test --log)
@@ -787,6 +820,14 @@ if ("kitten_tts2" IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(kitten_tts2_session_probe tests/kitten_tts2/session_probe.cpp)
     audiocpp_use_utf8_codepage(kitten_tts2_session_probe)
     target_link_libraries(kitten_tts2_session_probe PRIVATE engine_runtime)
+    if (ENGINE_ENABLE_HIP)
+        set(AUDIOCPP_KITTEN_TTS2_Q4_TEST_MODEL
+            "${CMAKE_CURRENT_SOURCE_DIR}/models/KittenTTS2-GGUF/kitten-tts2-20261021-q4_0.gguf"
+            CACHE FILEPATH "Local Kitten TTS 2 Q4_0 GGUF for the HIP decode test")
+        add_engine_test(kitten_tts2_hip_q4_test
+            tests/kitten_tts2/hip_q4_test.cpp "${AUDIOCPP_KITTEN_TTS2_Q4_TEST_MODEL}")
+        set_tests_properties(kitten_tts2_hip_q4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
 endif()
 
 # kale_tts
@@ -1051,13 +1092,6 @@ if (magenta_realtime_2 IN_LIST AUDIOCPP_LINKED_MODELS)
     target_link_libraries(magenta_musiccoca_parity PRIVATE engine_runtime ggml)
 endif()
 
-# mimi_latent_decoder_lifecycle
-if (pocket_tts_small IN_LIST AUDIOCPP_LINKED_MODELS)
-    add_executable(mimi_latent_decoder_lifecycle tests/codecs/mimi_latent_decoder_lifecycle.cpp app/cli/args.cpp)
-    target_link_libraries(mimi_latent_decoder_lifecycle PRIVATE engine_runtime ggml)
-    target_include_directories(mimi_latent_decoder_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-endif()
-
 # ming3_audio
 if ("ming3_audio" IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(ming3_audio_waveform_trim_test
@@ -1292,6 +1326,9 @@ if (cohere_asr2 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(cohere_asr2_reference_test tests/cohere_asr2/reference_test.cpp)
     target_include_directories(cohere_asr2_reference_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_sources(cohere_asr2_reference_test PRIVATE app/cli/args.cpp)
+    add_engine_test(cohere_asr2_hotwords_test tests/cohere_asr2/test_hotwords.cpp)
+    target_link_libraries(cohere_asr2_hotwords_test PRIVATE utf8proc_vendor)
+    audiocpp_use_utf8_codepage(cohere_asr2_hotwords_test)
 endif()
 
 # nemo_mel_migration_probe
@@ -1413,7 +1450,6 @@ endif()
 
 # parakeet_tdt
 add_engine_test(phonon_hotwords_test tests/parakeet_tdt/test_hotwords.cpp)
-target_sources(phonon_hotwords_test PRIVATE src/community_models/parakeet_tdt/hotwords.cpp)
 target_link_libraries(phonon_hotwords_test PRIVATE utf8proc_vendor)
 audiocpp_use_utf8_codepage(phonon_hotwords_test)
 
@@ -1566,6 +1602,11 @@ target_compile_definitions(rnnoise_utility_test PRIVATE
 # rosvot
 if (rosvot IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(rosvot_components tests/rosvot/components.cpp)
+endif()
+
+# sam_audio
+if (sam_audio IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(sam_audio_vision_embedding_test tests/sam_audio/test_vision_embedding.cpp)
 endif()
 
 # sanotts
@@ -1983,6 +2024,39 @@ if (zonos3 IN_LIST AUDIOCPP_LINKED_MODELS)
     endif()
 endif()
 
+# zonos3_small (a second loader in the zonos3 target)
+if (zonos3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    # Refcomp rows and teacher-forced backbone logits against the Python reference (tests/zonos3_small/make_goldens.py).
+    # The parity binary prints one line per case and exits non-zero when any case fails.
+    set(AUDIOCPP_ZONOS3_SMALL_MODEL_DIR "" CACHE PATH "ZONOS3-Small GGUF directory for the zonos3_small parity tests")
+    set(AUDIOCPP_ZONOS3_SMALL_BACKBONE "backbone-q8_0.gguf" CACHE STRING "Backbone GGUF in AUDIOCPP_ZONOS3_SMALL_MODEL_DIR")
+    set(AUDIOCPP_ZONOS3_SMALL_GOLDENS "" CACHE PATH "Golden directory written by tests/zonos3_small/make_goldens.py")
+    add_engine_test_target(zonos3_small_parity tests/zonos3_small/parity.cpp)
+    if (AUDIOCPP_ZONOS3_SMALL_MODEL_DIR AND AUDIOCPP_ZONOS3_SMALL_GOLDENS)
+        add_test(NAME zonos3_small_parity_wave COMMAND zonos3_small_parity wave
+            "${AUDIOCPP_ZONOS3_SMALL_MODEL_DIR}/wave-encoder.gguf" "${AUDIOCPP_ZONOS3_SMALL_GOLDENS}")
+        add_test(NAME zonos3_small_parity_refcomp COMMAND zonos3_small_parity refcomp
+            "${AUDIOCPP_ZONOS3_SMALL_MODEL_DIR}/refcomp.gguf" "${AUDIOCPP_ZONOS3_SMALL_GOLDENS}")
+        add_test(NAME zonos3_small_parity_backbone COMMAND zonos3_small_parity backbone
+            "${AUDIOCPP_ZONOS3_SMALL_MODEL_DIR}/${AUDIOCPP_ZONOS3_SMALL_BACKBONE}" "${AUDIOCPP_ZONOS3_SMALL_GOLDENS}")
+        add_test(NAME zonos3_small_parity_backbone_disk COMMAND zonos3_small_parity backbone
+            "${AUDIOCPP_ZONOS3_SMALL_MODEL_DIR}/${AUDIOCPP_ZONOS3_SMALL_BACKBONE}" "${AUDIOCPP_ZONOS3_SMALL_GOLDENS}"
+            --disk-experts)
+        set_tests_properties(zonos3_small_parity_wave zonos3_small_parity_refcomp zonos3_small_parity_backbone
+                             zonos3_small_parity_backbone_disk
+            PROPERTIES
+            TIMEOUT 3600
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    # Prompts with the checkpoint tokenizer (cases from tests/zonos3_small/make_prompt_cases.py).
+    add_engine_test_target(zonos3_small_chat_test tests/zonos3_small/chat_test.cpp)
+    if (AUDIOCPP_ZONOS3_SMALL_MODEL_DIR)
+        add_test(NAME zonos3_small_chat_test COMMAND zonos3_small_chat_test
+            "${AUDIOCPP_ZONOS3_SMALL_MODEL_DIR}/${AUDIOCPP_ZONOS3_SMALL_BACKBONE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/zonos3_small/prompt_cases.json")
+    endif()
+endif()
+
 # gigaedge_tts
 if (gigaedge_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     # Manual probe: the acoustic chain stage by stage against reference dumps (docs/models/gigaedge_tts.md).
@@ -2012,9 +2086,6 @@ if(longcat_audiodit2 IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(longcat_audiodit2_reference tests/longcat_audiodit2/reference.cpp)
     target_sources(longcat_audiodit2_reference PRIVATE app/cli/args.cpp)
     target_include_directories(longcat_audiodit2_reference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    add_engine_test_target(wav_vae_lifecycle_test tests/codecs/wav_vae_lifecycle.cpp)
-    target_sources(wav_vae_lifecycle_test PRIVATE app/cli/args.cpp)
-    target_include_directories(wav_vae_lifecycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 # Shared codepoint migration checks, using both models' installed resources.

@@ -41,6 +41,21 @@ struct ggml_cpu_optimized {
     int pool_threads = 0;
 };
 
+ggml_backend_buffer_t ggml_cpu_optimized_alloc_weights(const ggml_cpu_optimized * impl,
+        ggml_backend_t backend, ggml_context * ctx, ggml_tensor * const * weights, size_t count) {
+#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED) && defined(GGML_USE_CPU_REPACK)
+    if (impl && impl->avx512 && __builtin_cpu_supports("avx512vnni") &&
+        __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("f16c")) {
+        return ggml_optimized_v1::alloc_weights(backend, ctx, weights, count);
+    }
+#else
+    GGML_UNUSED(impl);
+    GGML_UNUSED(weights);
+    GGML_UNUSED(count);
+#endif
+    return ggml_backend_alloc_ctx_tensors(ctx, backend);
+}
+
 bool ggml_cpu_optimized_available() { return ggml_optimized_v1::available(); }
 // AMX-INT8 is used where the CPU and kernel allow it, unless isa=avx512 or isa=avx2 is given or GGML_OPTIMIZED_AMX=0
 // is set (a switch for comparisons, since applications may not pass backend parameters); isa=amx requires it.
@@ -110,7 +125,8 @@ ggml_cpu_optimized_plan * ggml_cpu_optimized_plan_create(ggml_cpu_optimized * im
     std::unordered_map<const ggml_tensor *, ggml_tensor *> lowered;
     if (!pool) {
         auto params = ggml_threadpool_params_default(threads);
-        params.poll = 0;
+        // Keep workers ready across short decode steps using the minimum nonzero poll budget.
+        params.poll = 1;
         if (!impl->pool || impl->pool_threads != threads) {
             impl->pool = std::shared_ptr<ggml_threadpool>(ggml_threadpool_new(&params), ggml_threadpool_free);
             impl->pool_threads = threads;
@@ -253,7 +269,13 @@ ggml_cpu_optimized_plan * ggml_cpu_optimized_plan_create(ggml_cpu_optimized * im
             native_fusion = node->src[0]->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
                 weight->type == GGML_TYPE_F32 && weight->ne[0] == node->ne[0] && weight->nb[0] == sizeof(float);
         }
-        if (!use_ref && !native_fusion && (affine_norm || snake_input || bias_input || ggml_optimized_v1::supports(node, impl->avx512))) {
+        bool packed_q8 = false;
+#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED) && defined(GGML_USE_CPU_REPACK)
+        packed_q8 = node->op == GGML_OP_MUL_MAT && node->src[0]->extra &&
+                    ggml_optimized_v1::is_packed_q8(node->src[0]);
+#endif
+        if (packed_q8 || (!use_ref && !native_fusion &&
+            (affine_norm || snake_input || bias_input || ggml_optimized_v1::supports(node, impl->avx512)))) {
             plan->original_tensors.push_back(node);
             auto copy = std::make_unique<ggml_tensor>(*node);
             lowered.emplace(node, copy.get());
@@ -281,6 +303,14 @@ ggml_cpu_optimized_plan * ggml_cpu_optimized_plan_create(ggml_cpu_optimized * im
             k->avx512 = impl->avx512;
             k->amx = impl->amx;
             k->executions = &impl->executions[affine_norm ? GGML_OP_AFFINE : k->op];
+#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED) && defined(GGML_USE_CPU_REPACK)
+            if (packed_q8) {
+                ggml_optimized_v1::prepare_packed_q8(node, *k, threads, plan->quantized_inputs);
+                plan->kernels.push_back(std::move(k));
+                plan->nodes.push_back(node);
+                continue;
+            }
+#endif
             k->reductions.resize(static_cast<size_t>(threads) * 2 + 2);
             if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0) {
                 k->quantized_inputs = &plan->quantized_inputs;
@@ -315,12 +345,19 @@ ggml_cpu_optimized_plan * ggml_cpu_optimized_plan_create(ggml_cpu_optimized * im
                 k->rounded_inputs = &plan->rounded_inputs;
                 plan->rounded_inputs.resize(std::max(plan->rounded_inputs.size(), static_cast<size_t>(ggml_nelements(node->src[1]))));
             }
+            if (node->op == GGML_OP_FLASH_ATTN_EXT)
+                k->inputs.resize(static_cast<size_t>(threads) * ggml_optimized_v1::prefill_rows(node->src[0]->ne[0]) * node->src[1]->ne[1]);
             if (node->op == GGML_OP_CONV_TRANSPOSE_1D) {
                 const auto * w = node->src[0];
                 const int64_t lanes = k->avx512 ? 16 : 8;
                 k->weights.resize(static_cast<size_t>((w->ne[1] + lanes - 1) / lanes) * w->ne[0] * w->ne[2] * lanes);
                 k->inputs.resize(ggml_nelements(node->src[1]));
                 if (w->type == GGML_TYPE_F16) k->fp16_inputs.resize(k->inputs.size());
+            }
+            if (ggml_optimized_v1::uses_f32_panels(node)) {
+                // Both panel widths divide the row count. Allow up to 63 bytes for alignment.
+                const auto * w = node->src[0];
+                k->weights.resize(static_cast<size_t>(w->ne[1]) * w->ne[0] + 15);
             }
             if (node->op == GGML_OP_CONV_2D) {
                 const auto * w = node->src[0];

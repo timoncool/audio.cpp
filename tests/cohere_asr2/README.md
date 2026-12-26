@@ -90,6 +90,23 @@ For token-limit and scoring checks, pass the same `--max-tokens` and
 can change a close beam ranking; report the exact differing text separately
 from teacher-forced KV correctness.
 
+## Hotwords
+
+```bash
+build/debug/bin/cohere_asr2_reference_test --model "$GGUF" --audio "$AUDIO" \
+  --other-audio "$CONTROL_AUDIO" --backend cuda --check-hotwords \
+  --hotwords "Tailscale,GGUF" --hotwords-score 3 --hotwords-expect Tailscale \
+  --check-hotword-control --log
+```
+
+`--audio` should contain the expected term; biased greedy and 4-beam decoding
+must both produce the `--hotwords-expect` text. `--other-audio` must contain
+none of the terms (ideally words sharing a first letter with a term); with
+`--check-hotword-control` its token IDs must be byte-identical with and
+without biasing. The check always verifies that a zero-score policy reproduces
+the unbiased greedy result. The checkpoint-free automaton unit test is
+`cohere_asr2_hotwords_test`.
+
 ## Streaming lifecycle
 
 The model reference target also checks native streaming against offline fixed
@@ -129,6 +146,17 @@ build/debug/bin/cohere_asr2_batch_test --model "$GGUF" --backend cuda \
   --audio "$MODEL/tests/audio/en_us-1671__row_000110.wav" \
   --other-audio "$MODEL/tests/audio/en_us-1852__row_000300.wav" \
   --third-audio "$MODEL/tests/audio/cmn_hans_cn-1759__row_000709.wav" --log
+```
+
+For the hotword isolation check, use the Nano Q8_0 package on CPU with
+`--smoke --check-hotwords` and the three recordings below. The test first
+requires distinct single-request transcripts for `tense` and `tens`, then
+compares A/B/A rows against those controls for greedy and three-beam decoding.
+
+```bash
+--audio assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav \
+--other-audio assets/asr_validation/librispeech/librispeech_test_other_7902-96591-0000.wav \
+--third-audio assets/asr_validation/librispeech/librispeech_test_other_7902-96591-0001.wav
 ```
 
 The test covers independently batched recordings, greedy and beam decoding,
