@@ -1,6 +1,8 @@
 # Model-specific component tests, checkpoint tests and manual parity probes.
 # Included only when ENGINE_BUILD_MODEL_TESTS is enabled.
 
+include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
+
 # Experimental native encoder/duration parity; no ONNX Runtime linkage.
 add_engine_test_target(chotu_encoder_parity tests/chotu_tts/encoder_parity.cpp)
 add_engine_test_target(chotu_decoder_parity tests/chotu_tts/encoder_parity.cpp)
