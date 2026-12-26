@@ -103,6 +103,7 @@ public:
     runtime::TaskResult finalize();
     runtime::TaskResult run(const runtime::TaskRequest & request, HistoryMode history = HistoryMode::Conversation);
     void interrupt();
+    bool duplex_active() const { return active_duplex() != nullptr; }
     // Duplex-only barge-in. Clear pending events, retain only played output and
     // keep consuming input. Calls are serialized with push_audio()/poll().
     void interrupt_output(int64_t played_frames);
@@ -128,6 +129,26 @@ class IConversationSession {
 public:
     virtual ~IConversationSession() = default;
     virtual Session & conversation() = 0;
+};
+
+// Optional cross-cast on the leased task, not a property of every chat model.
+enum class DuplexProfile { Unsupported, Haru4B, InteractiveTools };
+
+class IDuplexControl {
+public:
+    virtual ~IDuplexControl() = default;
+    virtual DuplexProfile duplex_profile() const = 0;
+};
+
+struct DuplexToolResult {
+    std::string call_id;
+    std::string result;
+};
+
+class IDuplexToolResults {
+public:
+    virtual ~IDuplexToolResults() = default;
+    virtual void accept_tool_result(const DuplexToolResult & result) = 0;
 };
 
 // Compatibility adapter for the existing task API. Models bind inference once;

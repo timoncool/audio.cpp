@@ -375,18 +375,19 @@ set_tests_properties(server_model_slots_test PROPERTIES TIMEOUT 60)
 add_executable(server_parallel_lifecycle_test tests/unittests/test_server_parallel_lifecycle.cpp)
 add_executable(server_multipart_detail_options_test tests/unittests/test_server_multipart_detail_options.cpp)
 add_executable(server_voices_test tests/unittests/test_server_voices.cpp)
+add_executable(server_duplex_control_test tests/unittests/test_server_duplex_control.cpp)
 add_executable(server_client_disconnect_test tests/unittests/test_server_client_disconnect.cpp)
 add_executable(server_runtime_selection_test tests/unittests/test_server_runtime_selection.cpp)
 add_executable(server_voice_preset_test tests/unittests/test_server_voice_preset.cpp)
 add_executable(server_request_errors_test tests/unittests/test_server_request_errors.cpp)
 foreach(target IN ITEMS server_parallel_lifecycle_test server_multipart_detail_options_test
         server_voices_test server_runtime_selection_test server_voice_preset_test server_request_errors_test
-        server_client_disconnect_test)
+        server_client_disconnect_test server_duplex_control_test)
     add_test(NAME ${target} COMMAND ${target})
 endforeach()
 set_tests_properties(server_parallel_lifecycle_test PROPERTIES TIMEOUT 90)
 set_tests_properties(server_multipart_detail_options_test server_voices_test server_runtime_selection_test
-    server_client_disconnect_test
+    server_client_disconnect_test server_duplex_control_test
     PROPERTIES TIMEOUT 60)
 
 add_engine_test(server_pcm16_encode_test tests/unittests/test_server_pcm16_encode.cpp)
@@ -395,7 +396,7 @@ add_engine_test(server_cors_test tests/unittests/test_server_cors.cpp)
 foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test server_cors_test
         server_parallel_lifecycle_test server_multipart_detail_options_test server_voices_test
         server_runtime_selection_test server_voice_preset_test server_request_errors_test
-        server_client_disconnect_test)
+        server_client_disconnect_test server_duplex_control_test)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/app/server
         "${AUDIOCPP_SERVER_TEST_GENERATED_DIR}"
@@ -407,10 +408,10 @@ foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test serve
 endforeach()
 foreach(target IN ITEMS server_pcm16_encode_test server_detail_stream_test server_cors_test
         server_runtime_selection_test server_voice_preset_test server_request_errors_test
-        server_multipart_detail_options_test server_voices_test server_client_disconnect_test)
+        server_multipart_detail_options_test server_voices_test server_client_disconnect_test server_duplex_control_test)
     target_link_libraries(${target} PRIVATE server_test_serial)
 endforeach()
-foreach(target IN ITEMS server_parallel_lifecycle_test server_multipart_detail_options_test server_voices_test)
+foreach(target IN ITEMS server_parallel_lifecycle_test server_multipart_detail_options_test server_voices_test server_duplex_control_test)
     target_link_libraries(${target} PRIVATE server_test_parallel)
 endforeach()
 

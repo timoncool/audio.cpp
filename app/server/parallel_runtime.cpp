@@ -90,6 +90,7 @@ ParallelServerState::ParallelServerState(
     : config_(std::move(config)),
       cors_policy_(CorsOriginPolicy::parse(config_.cors_origins)),
       request_base_(std::filesystem::absolute(std::move(request_base)).lexically_normal()) {
+    duplex_ = std::make_unique<DuplexRegistry>();
 #if !defined(AUDIOCPP_HAS_NATIVE_MODEL_MANAGER)
     (void) ui_resource_anchor;
 #endif
@@ -1296,6 +1297,22 @@ HttpResponse ParallelServerState::handle_speech_live(const HttpRequest & request
     }
 
     std::istream * pcm_input = request.body_stream;
+    if (duplex_requested(request, stream_format, sample_format, channels, sample_rate)) {
+        return duplex_->open(*pcm_input, std::move(task_request), return_text,
+            [this, model_ptr, request_lease](auto serve) {
+                const ScopedOmpNumThreads threads(config_.threads);
+                auto & model = *model_ptr;
+                const size_t slot = request_lease->slot();
+                ensure_model_loaded_locked(model);
+                auto * streaming = model.leased_interface<engine::runtime::IStreamingVoiceTaskSession>(slot);
+                if (!streaming || model.task.task != engine::runtime::VoiceTaskKind::SpeechToSpeech ||
+                    model.task.mode != engine::runtime::RunMode::Streaming || model.config.family != streaming->family()) {
+                    throw engine::runtime::InvalidRequestError("incompatible duplex session");
+                }
+                serve(*streaming);
+                last_activity_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+            });
+    }
     if (stream_format == "audio") {
         return chunked_audio_response([this, model_ptr, task_request, pcm_input, sample_rate, channels, sample_format, busy_timeout_ms, request_lease](
                                           HttpStreamWriter & writer) {

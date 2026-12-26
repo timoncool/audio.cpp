@@ -32,6 +32,8 @@
 
 namespace minitts::server {
 
+class DuplexRegistry;
+
 class ParallelServerState final : public IHttpHandler, public ServerFrontendContext {
 public:
     ParallelServerState(
@@ -287,6 +289,7 @@ private:
     std::atomic<bool> idle_unload_shutdown_{false};
     std::thread idle_unload_thread_;
     ServerFrontendRegistry frontends_;
+    std::unique_ptr<DuplexRegistry> duplex_;
 };
 
 }  // namespace minitts::server

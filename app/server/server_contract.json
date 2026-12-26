@@ -228,6 +228,55 @@
         ]
       }
     },
+    "/v1/audio/speech/live/control": {
+      "post": {
+        "operationId": "post_v1_audio_speech_live_control",
+        "summary": "Control an active studio.duplex.v1 reply on another connection",
+        "description": "Same origin only. Never redirect credentials, log them or put them in a URL or JSON. No query. Send one flat JSON object (8192 bytes maximum), one control at a time. Echo session_id, epoch and current reply_id. Control seq starts at 1 per session, independent of SSE seq; increment only after control.ack. played_frames advances strictly. interrupt_output includes the final count (may equal the latest acknowledgement); stop playback and discard buffered audio. Counts are actually played mono sample frames at output rate from the start of this reply only. The server adds the previously retained prefix once and trims the chat to that boundary. resume_output addresses the interrupted reply and returns a new reply_id starting at zero. The microphone continues while muted. A tool_result is allowed only when advertised and only once for the current outstanding call_id. Haru rejects it. Nothing is executed externally. Invalid JSON (400), credentials (403), stale or impossible controls (409), busy (429) and timeout (503) do not advance seq. Authority ends on EOF, disconnect or failure.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Studio-Duplex-Token",
+            "required": true,
+            "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id", "epoch", "reply_id", "seq", "op"],
+                "properties": {
+                  "session_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                  "epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                  "reply_id": { "type": "string", "maxLength": 32 },
+                  "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                  "op": { "type": "string", "enum": ["played_frames", "interrupt_output", "resume_output", "tool_result"] },
+                  "played_frames": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "call_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "result": { "type": "string", "maxLength": 4096 }
+                },
+                "oneOf": [
+                  { "properties": { "op": { "enum": ["played_frames", "interrupt_output"] } }, "required": ["played_frames"], "maxProperties": 6 },
+                  { "properties": { "op": { "const": "resume_output" } }, "maxProperties": 5 },
+                  { "properties": { "op": { "const": "tool_result" } }, "required": ["call_id", "result"], "maxProperties": 7 }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied by the owner, not merely queued. control.ack echoes seq, op and any call_id, with current reply_id and reply-local played_frames. Rejections use HTTP errors with type control.rejected.",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["type", "seq", "op", "reply_id", "played_frames"] } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/audio/speech/live": {
       "post": {
         "operationId": "post_v1_audio_speech_live",
@@ -235,7 +284,15 @@
         "description": "`POST /v1/audio/speech/live` is the live-ingest variant for speech-to-speech models: the request body is raw PCM sent with `Transfer-Encoding: chunked`, and the response can emit audio while the input stream is still open. `input` is the text a text-to-speech model speaks and is required for it. A speech-to-speech or voice-conversion entry (task `s2s`, `vc` or `svc`) takes it as an optional prompt, such as PersonaPlex's persona prompt or the system prompt of LFM2.5-Audio or LFM3-Audio, and without it the model uses its default. The route's `speech.audio.done` timing reports `ttft_ms` only when first output audio occurs after the input stream ends. If output audio starts before the input stream closes, `ttft_ms` is `null`, `first_audio_before_input_end=true`, and `overlap_ms` reports how much earlier the first output arrived. `request_start_to_first_audio_ms` is also included for transport diagnostics.\n\nWith `return_text=true` (or `1`), the stream also carries the text the model writes as it speaks, such as a spoken reply's words. `speech.text.delta` events carry the text written since the previous event, in order with the audio deltas (an event's text comes before its audio), and `speech.text.done` carries the whole text before `speech.audio.done`:\n\n```text\ndata: {\"type\":\"speech.text.delta\",\"delta\":\"Sure! How about\"}\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"<base64 PCM>\"}\n...\ndata: {\"type\":\"speech.text.done\",\"text\":\"Sure! How about ...\"}\ndata: {\"type\":\"speech.audio.done\",\"timing\":{...}}\ndata: [DONE]\n```\n\nWithout `return_text` the stream is audio only. `return_text` needs `stream_format=sse`; a model that writes no text ends the stream with an error event after its audio.\n\nUses the same full-duplex HTTP/1.1 transport requirements, PCM declaration bounds and live_ingest limits as live transcription below. Timing keys measure first audio, not first text. Query parameters provide the request settings; this route does not read a JSON body.\n\nSee [live transcription](#post-v1audiotranscriptionslive) for live_ingest configuration and proxy requirements. Normal input parameters and returned PCM still depend on the selected speech model; query sample_rate/channels describe input, not output.",
         "responses": {
           "200": {
-            "description": "Live speech response.",
+            "description": "Live speech response. Only after duplex negotiation: no-store; require exactly one matching protocol and one nonempty token before consuming SSE. Keep the token private to this stream handle. session.started contains session_id and epoch only. reply.started, speech.text.delta (if requested), speech.audio.delta, audio.end (frames) and reply.done (reason interrupted, final or eof) carry reply_id and increasing SSE seq. input_frame counts consumed mono input samples, opening marks prompt output before input, sample_rate is the output rate, frame_index is the zero-based reply-local sample offset of an audio delta. Boundaries from controls are transport segments, delivered before the next PCM output or at EOF. Silent steps are not errors. Only tool-capable sessions may emit yield and tool_call (call_id, name, arguments); Haru has neither. Only stream EOF produces speech.audio.done (timing null if silent) and [DONE].",
+            "headers": {
+              "X-Studio-Duplex-Protocol": { "schema": { "type": "string", "const": "studio.duplex.v1" } },
+              "X-Studio-Duplex-Token": { "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+              "X-Studio-Duplex-Capabilities": { "schema": { "type": "string" }, "description": "Haru-4B: played_frames,interrupt_output,resume_output" },
+              "X-Studio-Duplex-Input-Rate": { "schema": { "type": "integer", "const": 24000 } },
+              "X-Studio-Duplex-Output-Rate": { "schema": { "type": "integer", "const": 24000 } },
+              "Cache-Control": { "schema": { "type": "string" }, "description": "no-store for duplex" }
+            },
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -266,6 +323,12 @@
           }
         },
         "parameters": [
+          {
+            "name": "X-Studio-Duplex-Protocol",
+            "in": "header",
+            "schema": { "type": "string", "const": "studio.duplex.v1" },
+            "description": "Explicit opt-in only, SSE with sample_rate=24000, mono s16le. Requires a capable active streaming chat session (Haru-4B, not IQ). Incompatible negotiation fails without credentials. Omit for unchanged legacy behavior."
+          },
           {
             "name": "model",
             "in": "query",

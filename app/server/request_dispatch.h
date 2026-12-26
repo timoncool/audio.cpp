@@ -3,6 +3,7 @@
 #include "busy_guard.h"
 #include "client_disconnect.h"
 #include "cors.h"
+#include "duplex_control.h"
 #include "model_memory.h"
 #include "server_protocol.h"
 
@@ -27,7 +28,8 @@ struct RequestDispatcher {
     HttpResponse response;
     const std::string allowed_origin = state.get_allowed_origin(request);
     try {
-      log_request_body_if_enabled(state.config_, request);
+      const bool control = request.path == "/v1/audio/speech/live/control";
+      if (!control) log_request_body_if_enabled(state.config_, request);
       if (request.method == "OPTIONS" &&
           (!allowed_origin.empty() || state.config_.ui_enabled)) {
         response.status = 204;
@@ -115,6 +117,8 @@ struct RequestDispatcher {
       } else if (request.method == "POST" &&
                  request.path == "/v1/audio/speech/live") {
         response = state.handle_speech_live(request);
+      } else if (request.method == "POST" && control) {
+        response = state.duplex_->control(request);
       } else if (request.method == "POST" &&
                  request.path == "/v1/audio/transcriptions") {
         response = state.handle_transcription(request);

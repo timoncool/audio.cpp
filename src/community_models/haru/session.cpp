@@ -87,7 +87,7 @@ runtime::StreamEvent event_for(Frame frame) {
     return event;
 }
 
-class HaruSession final : public runtime::RuntimeSessionBase, public chat::TaskSession {
+class HaruSession final : public runtime::RuntimeSessionBase, public chat::TaskSession, public chat::IDuplexControl {
 public:
     HaruSession(runtime::TaskSpec task, runtime::SessionOptions options,
         std::shared_ptr<const LoadedAssets> loaded, std::shared_ptr<const model_spec::ModelContract> contract)
@@ -128,6 +128,14 @@ public:
     std::string family() const override { return family_name; }
     runtime::VoiceTaskKind task_kind() const override { return task_.task; }
     runtime::RunMode run_mode() const override { return task_.mode; }
+
+    chat::DuplexProfile duplex_profile() const override {
+        if (task_.mode != runtime::RunMode::Streaming || task_.task != runtime::VoiceTaskKind::SpeechToSpeech ||
+            assets_->package.backbone->iq_moe || assets_->package.codec.frame_samples != 3200 || sample_rate != 24000) {
+            return chat::DuplexProfile::Unsupported;
+        }
+        return chat::DuplexProfile::Haru4B;
+    }
 
     void prepare(const runtime::SessionPreparationRequest &) override {
         if (!model_) {
