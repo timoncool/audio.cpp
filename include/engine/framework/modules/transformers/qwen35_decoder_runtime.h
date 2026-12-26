@@ -16,6 +16,15 @@ namespace engine::moe { class MoePreparedGraph; }
 
 namespace engine::modules {
 
+class Qwen35LayerProjections {
+public:
+    virtual ~Qwen35LayerProjections() = default;
+    virtual core::TensorValue bind(const std::string & name, int64_t rows, int64_t columns) = 0;
+    virtual size_t count() const noexcept = 0;
+    virtual void project(ggml_backend_t backend, const ggml_tensor & weight,
+        const ggml_tensor & input, ggml_tensor & output) = 0;
+};
+
 struct Qwen35DecoderConfig {
     int64_t vocab_size = 248096;
     int64_t hidden_size = 4096;
@@ -51,6 +60,7 @@ struct Qwen35DecoderConfig {
     bool mixed_expert_backends = false;
     // Only for untied tables. The alternate context must outlive the runtime.
     core::ExecutionContext * embedding_execution = nullptr;
+    std::shared_ptr<Qwen35LayerProjections> layer_projections;
 };
 
 struct Qwen35DecoderForwardResult {

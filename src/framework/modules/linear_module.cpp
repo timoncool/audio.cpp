@@ -81,6 +81,9 @@ core::TensorValue LinearModule::build(
 
     core::validate_rank_between(input, 1, core::kMaxTensorRank, "input");
     core::validate_last_dim(input, config_.in_features, "input");
+    if (weights.external_projection && weights.input_factor) {
+        throw std::runtime_error("External projection cannot use an input factor");
+    }
     if (weights.input_factor) {
         core::validate_rank_between(*weights.input_factor, 2, 2, "input_factor");
         const auto rank = weights.input_factor->shape.at(0);
@@ -113,6 +116,24 @@ core::TensorValue LinearModule::build(
     const auto matrix_input = batched ? contiguous_input
         : core::reshape_tensor(ctx, contiguous_input, flatten_to_matrix_shape(contiguous_input.shape));
 
+    if (weights.external_projection) {
+        auto * weight = weights.weight.tensor;
+        if (config_.use_bias || weights.bias || lowering_count || config_.cuda_f16_output || batched ||
+            !weight || !weight->data || weight->type != GGML_TYPE_I8 || weights.weight.type != GGML_TYPE_I8 ||
+            weight->ne[0] != config_.in_features || weight->ne[1] != config_.out_features ||
+            !ggml_is_matrix(weight) || !ggml_is_contiguous(weight) ||
+            matrix_input.tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(matrix_input.tensor)) {
+            throw std::runtime_error("Invalid external linear projection operands or lowering");
+        }
+        ggml_tensor * args[] = {matrix_input.tensor, weight};
+        auto * result = ggml_custom_4d(ctx.ggml, GGML_TYPE_F32, config_.out_features,
+            matrix_input.tensor->ne[1], 1, 1, args, 2,
+            [](ggml_tensor *, int, int, void *) { GGML_ABORT("External projection requires segmented execution"); },
+            1, nullptr);
+        ggml_set_name(result, external_node_name);
+        return core::reshape_tensor(ctx, core::wrap_tensor(result, matrix_input.shape.with_last_dim(config_.out_features)),
+            input.shape.with_last_dim(config_.out_features));
+    }
     ggml_tensor * projected_raw = config_.cuda_f16_output
         ? ggml_mul_mat_f16(ctx.ggml, weights.weight.tensor, matrix_input.tensor)
         : ggml_mul_mat(ctx.ggml, weights.weight.tensor, matrix_input.tensor);

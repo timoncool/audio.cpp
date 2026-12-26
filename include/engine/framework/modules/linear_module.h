@@ -26,10 +26,13 @@ struct LinearWeights {
     std::optional<core::TensorValue> bias;
     // Optional [rank, in] factor applied before weight [out, rank].
     std::optional<core::TensorValue> input_factor = std::nullopt;
+    // Raw byte matrix. The graph owner must dispatch this node outside ggml.
+    bool external_projection = false;
 };
 
 class LinearModule {
 public:
+    static constexpr const char * external_node_name = "linear.external_projection";
     explicit LinearModule(LinearConfig config);
 
     const LinearConfig & config() const noexcept;

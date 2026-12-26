@@ -28,6 +28,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,12 @@ struct GraphMemory {
     std::unique_ptr<moe::MoePreparedGraph> prepared;
     ggml_backend_buffer_t input_buffer = nullptr;
     ggml_cgraph * graph = nullptr;
+    struct Segment {
+        ggml_cgraph * ordinary;
+        ggml_tensor * projection;
+    };
+    std::vector<Segment> segments;
+    std::shared_ptr<Qwen35LayerProjections> projections;
 
     ~GraphMemory() {
         reset(nullptr);
@@ -69,9 +76,15 @@ struct GraphMemory {
     void reset(ggml_backend_t backend) {
         if (prepared) {
             prepared.reset();
+        } else if (backend && projections) {
+            for (auto segment : segments) {
+                if (segment.ordinary) core::release_backend_graph_resources(backend, segment.ordinary);
+            }
         } else if (graph != nullptr && backend != nullptr) {
             core::release_backend_graph_resources(backend, graph);
         }
+        segments.clear();
+        projections.reset();
         graph = nullptr;
         gallocr.reset();
         if (input_buffer != nullptr) {
@@ -83,8 +96,9 @@ struct GraphMemory {
     }
 
     core::ModuleBuildContext initialize(const core::ExecutionContext & execution,
-        const char * label, size_t arena_bytes, bool scheduled) {
-        if (scheduled) {
+        const char * label, size_t arena_bytes, const Qwen35DecoderConfig & config) {
+        projections = config.layer_projections;
+        if (config.prepared_feed_forward) {
             prepared = std::make_unique<moe::MoePreparedGraph>(execution,
                 core::PreparedGraphConfig{label, arena_bytes, graph_nodes});
             return prepared->build_context();
@@ -99,6 +113,28 @@ struct GraphMemory {
     }
 
     void allocate(ggml_backend_t backend, const char * label, bool mixed_expert_backends) {
+        // Allocate the entire DAG, including the projection edges. Slices borrow
+        // this layout so live residuals and projection operands cannot alias.
+        if (projections) {
+            std::unordered_set<ggml_tensor *> seen;
+            int begin = 0;
+            const int end = ggml_graph_n_nodes(graph);
+            for (int i = 0; i < end; ++i) {
+                auto * node = ggml_graph_node(graph, i);
+                if (node->op != GGML_OP_CUSTOM) continue;
+                if (std::string(ggml_get_name(node)) != LinearModule::external_node_name ||
+                    !node->src[0] || !node->src[1] || node->src[1]->type != GGML_TYPE_I8 ||
+                    !seen.insert(node->src[1]).second) {
+                    throw std::runtime_error("Unexpected or duplicate Qwen3.5 external projection");
+                }
+                segments.push_back({begin < i ? ggml_graph_slice(ctx.get(), graph, begin, i) : nullptr, node});
+                begin = i + 1;
+            }
+            if (seen.empty() || seen.size() != projections->count()) {
+                throw std::runtime_error("Incomplete Qwen3.5 external projection graph");
+            }
+            if (begin < end) segments.push_back({ggml_graph_slice(ctx.get(), graph, begin, end), nullptr});
+        }
         // Scheduled graphs borrow fixed inputs and state on the primary
         // backend. In particular, prefill and decode share the same caches.
         input_buffer = ggml_backend_alloc_ctx_tensors(input_ctx ? input_ctx.get() : ctx.get(), backend);
@@ -127,7 +163,24 @@ struct GraphMemory {
             prepared->compute();
             return GGML_STATUS_SUCCESS;
         }
-        return core::compute_backend_graph(backend, graph, nullptr, label);
+        if (!projections) return core::compute_backend_graph(backend, graph, nullptr, label);
+        ggml_status status = GGML_STATUS_SUCCESS;
+        try {
+            for (auto segment : segments) {
+                if (segment.ordinary) {
+                    status = core::compute_backend_graph_async(backend, segment.ordinary, label);
+                    if (status != GGML_STATUS_SUCCESS) break;
+                }
+                if (auto * node = segment.projection) {
+                    projections->project(backend, *node->src[1], *node->src[0], *node);
+                }
+            }
+        } catch (...) {
+            ggml_backend_synchronize(backend);
+            throw;
+        }
+        ggml_backend_synchronize(backend);
+        return status;
     }
 
 private:
@@ -221,6 +274,15 @@ struct Qwen35Weights {
     modules::LinearWeights lm_head;
 };
 
+LinearWeights layer_projection(core::BackendWeightStore & store, const assets::TensorSource & source,
+    const std::string & prefix, assets::TensorStorageType storage, int64_t rows, int64_t columns,
+    const Qwen35DecoderConfig & config) {
+    if (!config.layer_projections) {
+        return binding::linear_from_source(store, source, prefix, storage, rows, columns, false);
+    }
+    return {config.layer_projections->bind(prefix + ".weight", rows, columns), std::nullopt, std::nullopt, true};
+}
+
 FullAttentionWeights load_full_attention(
     core::BackendWeightStore & store,
     const assets::TensorSource & source,
@@ -228,38 +290,38 @@ FullAttentionWeights load_full_attention(
     const Qwen35DecoderConfig & config,
     assets::TensorStorageType storage_type) {
     FullAttentionWeights out;
-    out.q_proj = binding::linear_from_source(
+    out.q_proj = layer_projection(
         store,
         source,
         prefix + ".q_proj",
         storage_type,
         config.heads * config.head_dim * 2,
         config.hidden_size,
-        false);
-    out.k_proj = binding::linear_from_source(
+        config);
+    out.k_proj = layer_projection(
         store,
         source,
         prefix + ".k_proj",
         storage_type,
         config.kv_heads * config.head_dim,
         config.hidden_size,
-        false);
-    out.v_proj = binding::linear_from_source(
+        config);
+    out.v_proj = layer_projection(
         store,
         source,
         prefix + ".v_proj",
         storage_type,
         config.kv_heads * config.head_dim,
         config.hidden_size,
-        false);
-    out.o_proj = binding::linear_from_source(
+        config);
+    out.o_proj = layer_projection(
         store,
         source,
         prefix + ".o_proj",
         storage_type,
         config.hidden_size,
         config.heads * config.head_dim,
-        false);
+        config);
     out.q_norm = binding::norm_weight_from_source(store, source, prefix + ".q_norm", config.head_dim);
     out.k_norm = binding::norm_weight_from_source(store, source, prefix + ".k_norm", config.head_dim);
     return out;
@@ -275,10 +337,10 @@ modules::GatedDeltaNetWeights load_linear_attention(
     const int64_t key_dim = config.linear_key_head_dim * config.linear_num_key_heads;
     const int64_t value_dim = config.linear_value_head_dim * config.linear_num_value_heads;
     const int64_t conv_dim = key_dim * 2 + value_dim;
-    out.in_proj_qkv = binding::linear_from_source(store, source, prefix + ".in_proj_qkv", storage_type, conv_dim, config.hidden_size, false);
-    out.in_proj_z = binding::linear_from_source(store, source, prefix + ".in_proj_z", storage_type, value_dim, config.hidden_size, false);
-    out.in_proj_b = binding::linear_from_source(store, source, prefix + ".in_proj_b", storage_type, config.linear_num_value_heads, config.hidden_size, false);
-    out.in_proj_a = binding::linear_from_source(store, source, prefix + ".in_proj_a", storage_type, config.linear_num_value_heads, config.hidden_size, false);
+    out.in_proj_qkv = layer_projection(store, source, prefix + ".in_proj_qkv", storage_type, conv_dim, config.hidden_size, config);
+    out.in_proj_z = layer_projection(store, source, prefix + ".in_proj_z", storage_type, value_dim, config.hidden_size, config);
+    out.in_proj_b = layer_projection(store, source, prefix + ".in_proj_b", storage_type, config.linear_num_value_heads, config.hidden_size, config);
+    out.in_proj_a = layer_projection(store, source, prefix + ".in_proj_a", storage_type, config.linear_num_value_heads, config.hidden_size, config);
     out.conv_weight = store.load_tensor(
         source,
         prefix + ".conv1d.weight",
@@ -287,7 +349,7 @@ modules::GatedDeltaNetWeights load_linear_attention(
     out.dt_bias = store.load_f32_tensor(source, prefix + ".dt_bias", {config.linear_num_value_heads});
     out.a_log = store.load_f32_tensor(source, prefix + ".A_log", {config.linear_num_value_heads});
     out.norm = binding::norm_weight_from_source(store, source, prefix + ".norm", config.linear_value_head_dim);
-    out.out_proj = binding::linear_from_source(store, source, prefix + ".out_proj", storage_type, config.hidden_size, value_dim, false);
+    out.out_proj = layer_projection(store, source, prefix + ".out_proj", storage_type, config.hidden_size, value_dim, config);
     return out;
 }
 
@@ -304,6 +366,9 @@ std::shared_ptr<Qwen35Weights> load_qwen35_weights(
         "qwen35_decoder.weights",
         weight_context_bytes);
     const auto & c = config;
+    if (c.layer_projections && c.prepared_feed_forward) {
+        throw std::invalid_argument("External layer projections cannot use prepared MoE graphs");
+    }
     const std::string & root = c.weight_prefix;
     auto * table_store = weights->store.get();
     if (c.embedding_execution) {
@@ -333,7 +398,14 @@ std::shared_ptr<Qwen35Weights> load_qwen35_weights(
         } else {
             out.linear = load_linear_attention(*weights->store, source, prefix + ".linear_attn", c, storage_type);
         }
-        if (!c.prepared_feed_forward) {
+        if (c.layer_projections) {
+            out.mlp.gate_proj = layer_projection(*weights->store, source, prefix + ".mlp.gate_proj",
+                storage_type, c.intermediate_size, c.hidden_size, c);
+            out.mlp.up_proj = layer_projection(*weights->store, source, prefix + ".mlp.up_proj",
+                storage_type, c.intermediate_size, c.hidden_size, c);
+            out.mlp.down_proj = layer_projection(*weights->store, source, prefix + ".mlp.down_proj",
+                storage_type, c.hidden_size, c.intermediate_size, c);
+        } else if (!c.prepared_feed_forward) {
             out.mlp = binding::gated_feed_forward_from_source(
                 *weights->store, source, prefix + ".mlp", storage_type, c.hidden_size, c.intermediate_size, false);
         }
@@ -599,7 +671,7 @@ private:
         }
         mem_.reset(execution_.backend());
         auto ctx = mem_.initialize(execution_, "qwen35_decoder.forward", graph_arena_bytes_,
-            static_cast<bool>(config_.prepared_feed_forward));
+            config_);
         ggml_init_params input_params{16ull * 1024ull * 1024ull, nullptr, true};
         mem_.input_ctx.reset(ggml_init(input_params));
         core::ModuleBuildContext input_ctx{mem_.input_ctx.get(), "qwen35_decoder.forward.inputs", execution_.backend_type()};
@@ -839,7 +911,7 @@ public:
             throw std::runtime_error("Qwen3.5 decoder cached decode requires positive cache length");
         }
         auto ctx = decode_mem_.initialize(execution_, "qwen35_decoder.cached_decode",
-            graph_arena_bytes, static_cast<bool>(config_.prepared_feed_forward));
+            graph_arena_bytes, config_);
         auto input_ctx = ctx;
         if (decode_mem_.prepared) {
             decode_mem_.input_ctx.reset(ggml_init({16ull * 1024ull * 1024ull, nullptr, true}));
@@ -924,6 +996,10 @@ public:
 
     void reset() {
         valid_steps_ = 0;
+        if (config_.layer_projections) {
+            for (auto * key : full_key_caches_) ggml_backend_tensor_memset(key, 0, 0, ggml_nbytes(key));
+            for (auto * value : full_value_caches_) ggml_backend_tensor_memset(value, 0, 0, ggml_nbytes(value));
+        }
         const int64_t state_values = config_.linear_value_head_dim * config_.linear_value_head_dim * config_.linear_num_value_heads;
         const int64_t key_dim = config_.linear_key_head_dim * config_.linear_num_key_heads;
         const int64_t value_dim = config_.linear_value_head_dim * config_.linear_num_value_heads;
@@ -1005,7 +1081,7 @@ private:
         prefill_initial_state_ = nullptr;
         prefill_attention_mask_ = nullptr;
         auto ctx = prefill_mem_.initialize(execution_, "qwen35_decoder.prefill",
-            128ull * 1024ull * 1024ull, static_cast<bool>(config_.prepared_feed_forward));
+            128ull * 1024ull * 1024ull, config_);
         ggml_init_params input_params{32ull * 1024ull * 1024ull, nullptr, true};
         prefill_mem_.input_ctx.reset(ggml_init(input_params));
         core::ModuleBuildContext input_ctx{prefill_mem_.input_ctx.get(), "qwen35_decoder.prefill.inputs", execution_.backend_type()};
