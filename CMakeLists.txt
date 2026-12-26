@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(AudioCpp LANGUAGES C CXX)
+include(cmake/msvc_showincludes.cmake)
 
 set(AUDIOCPP_VERSION "dev" CACHE STRING "audio.cpp version string")
 

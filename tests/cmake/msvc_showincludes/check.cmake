@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.20)
+
+get_filename_component(build "${CMAKE_CURRENT_LIST_DIR}/../../../build" ABSOLUTE)
+set(root "${build}/include-root")
+string(RANDOM LENGTH 12 suffix)
+set(fixture "${build}/showincludes test ${suffix}")
+file(MAKE_DIRECTORY "${fixture}")
+set(header "${fixture}/probe_value.h")
+file(WRITE "${header}" "#define PROBE_VALUE 10\n")
+
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}" -B "${fixture}" -G Ninja
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+        -DCMAKE_C_FLAGS=/utf-8 "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc"
+    COMMAND_ERROR_IS_FATAL ANY)
+
+file(READ "${root}/build.ninja" graph)
+if(NOT graph MATCHES "cmake[/\\\\]msvc_showincludes\\.cmake")
+    message(FATAL_ERROR "Root Ninja graph does not include the showIncludes module")
+endif()
+foreach(tree IN ITEMS root fixture)
+    file(READ "${${tree}}/CMakeFiles/rules.ninja" rules)
+    string(REGEX MATCH "msvc_deps_prefix = [^\r\n]+" ${tree}_prefix "${rules}")
+endforeach()
+if(NOT root_prefix STREQUAL fixture_prefix)
+    message(FATAL_ERROR "Inconsistent Ninja prefixes: '${root_prefix}' vs '${fixture_prefix}'")
+endif()
+if(NOT root_prefix)
+    message(STATUS "Root and fixture use Ninja's default English prefix")
+else()
+    message(STATUS "Root and fixture: ${root_prefix}")
+endif()
+
+foreach(expected IN ITEMS 10 22)
+    if(expected EQUAL 22)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1 COMMAND_ERROR_IS_FATAL ANY)
+        file(WRITE "${header}" "#define PROBE_VALUE 22\n")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${fixture}" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${fixture}/probe.exe" RESULT_VARIABLE value)
+    if(NOT value STREQUAL expected)
+        message(FATAL_ERROR "Expected ${expected}, got ${value}")
+    endif()
+    message(STATUS "probe.exe returned ${value}")
+    execute_process(COMMAND ninja -t deps CMakeFiles/probe.dir/main.cpp.obj
+        WORKING_DIRECTORY "${fixture}" OUTPUT_VARIABLE deps COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT deps MATCHES "#deps [1-9][0-9]*,[^\n]*[(]VALID[)]" OR
+       NOT deps MATCHES "[ \t/\\\\]probe_value\\.h[\r\n]")
+        message(FATAL_ERROR "Missing header dependency: ${deps}")
+    endif()
+    message(STATUS "${deps}")
+endforeach()
+
+set(object "${fixture}/CMakeFiles/probe.dir/main.cpp.obj")
+file(TIMESTAMP "${object}" before "%s")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1 COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${fixture}" COMMAND_ERROR_IS_FATAL ANY)
+file(TIMESTAMP "${object}" after "%s")
+if(NOT before OR NOT before STREQUAL after)
+    message(FATAL_ERROR "Missing or rebuilt object on unchanged build")
+endif()
