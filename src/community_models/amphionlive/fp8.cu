@@ -96,11 +96,41 @@ __global__ void dynamic_mma(Fp8Projection op, const float * scales, const uint8_
         const unsigned a3 = fragment(w.codes, w.rows, w.columns, w.ld, row + 8, k + 16);
         const unsigned b0 = fragment(codes, op.batch, w.columns, w.columns, first + group, k);
         const unsigned b1 = fragment(codes, op.batch, w.columns, w.columns, first + group, k + 16);
-        asm volatile(
-            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        // Pair adjacent weight exponents and keep one activation exponent.
+        // In common units each partial dot is bounded by 32 * 30 * 15 < 2^14.
+        unsigned weight_bins = 0;
+        unsigned input_bins = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned shift = 8 * i + 3;
+            weight_bins |= (1u << ((a0 >> shift) & 14)) | (1u << ((a1 >> shift) & 14)) |
+                           (1u << ((a2 >> shift) & 14)) | (1u << ((a3 >> shift) & 14));
+            input_bins |= (1u << ((b0 >> shift) & 15)) | (1u << ((b1 >> shift) & 15));
+        }
+        // All lanes must issue the same MMAs, including lanes with padded fragments.
+        weight_bins = __reduce_or_sync(0xffffffff, weight_bins);
+        input_bins = __reduce_or_sync(0xffffffff, input_bins);
+        for (; weight_bins; weight_bins &= weight_bins - 1) {
+            const unsigned pair = unsigned(__ffs(weight_bins) - 1) * 0x08080808u;
+            const unsigned w0 = a0 & __vcmpeq4(a0 & 0x70707070u, pair);
+            const unsigned w1 = a1 & __vcmpeq4(a1 & 0x70707070u, pair);
+            const unsigned w2 = a2 & __vcmpeq4(a2 & 0x70707070u, pair);
+            const unsigned w3 = a3 & __vcmpeq4(a3 & 0x70707070u, pair);
+            for (unsigned bins = input_bins; bins; bins &= bins - 1) {
+                const unsigned exponent = unsigned(__ffs(bins) - 1) * 0x08080808u;
+                const unsigned x0 = b0 & __vcmpeq4(b0 & 0x78787878u, exponent);
+                const unsigned x1 = b1 & __vcmpeq4(b1 & 0x78787878u, exponent);
+                // Never feed the running F32 sum back through the tensor core.
+                float partial[4] = {};
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(partial[0]), "+f"(partial[1]), "+f"(partial[2]), "+f"(partial[3])
+                    : "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(x0), "r"(x1));
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i) acc[i] += partial[i];
+            }
+        }
     }
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
