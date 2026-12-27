@@ -1,17 +1,39 @@
 #include "engine/community_models/amphionlive/session.h"
+#include "engine/community_models/amphionlive/talker.h"
+#include "engine/framework/audio/wav_writer.h"
 #include "engine/framework/io/sha256.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 
 #include <algorithm>
 #include <chrono>
-#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <iostream>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <numeric>
+#include <new>
 #include <stdexcept>
+
+// One-shot fault in the test executable, disarmed before stack unwinding.
+static thread_local int allocations_before_failure = -1;
+
+void * operator new(std::size_t size) {
+    if (allocations_before_failure >= 0 && allocations_before_failure-- == 0)
+        throw std::bad_alloc();
+    if (auto * memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void * memory) noexcept { std::free(memory); }
+void operator delete(void * memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 using namespace engine;
@@ -35,12 +57,14 @@ void rejects(Action action, const char * scenario) {
 
 struct Trace {
     int live = 0;
+    int begins = 0;
     int ends = 0;
     int cancels = 0;
     int consumed = 0;
     bool oom = false;
     bool tool = false;
     bool speech_before_tool = false;
+    int tool_start = 1;
     bool consecutive = false;
     std::vector<float> states;
     std::vector<int32_t> previous;
@@ -110,7 +134,7 @@ struct Tiny : amph::detail::Stages {
         if (trace.consecutive && output.frame == 2) id = Tokens::im_end;
         if (trace.consecutive && output.frame == 3) id = Tokens::im_start;
         if (trace.tool) {
-            const auto start = trace.speech_before_tool ? 2 : 1;
+            const auto start = trace.speech_before_tool ? 2 : trace.tool_start;
             if (output.frame == start) id = Tokens::tool_call;
             if (output.frame == start + 1) id = 3;
             if (output.frame == start + 2) id = Tokens::tool_call_end;
@@ -130,13 +154,17 @@ struct Tiny : amph::detail::Stages {
     std::string decode(int32_t id) override {
         if (id == Tokens::tool_call_end) return "</tool_call>";
         if (id == 3) return "<function=ping></function>";
+        if (id == 4) return "<function=ping>";
+        if (id == 5) return "</function>";
         return id == 1 ? "a" : "b";
     }
     std::vector<int32_t> encode(const std::string & result) override {
+        if (result == "large") return {11, 12, 13};
         require(result == "ok", "tool payload changed");
         return {11};
     }
     void begin_reply(uint64_t) override {
+        ++trace.begins;
         pending = 0;
         ended = flushed = false;
     }
@@ -184,6 +212,36 @@ runtime::AudioChunk blocks(int64_t index, std::initializer_list<float> impulses)
     return chunk;
 }
 
+void talker_inventory() {
+    for (const std::string prefix : {"", "tokenizer/", "llm_config/"}) {
+        amph::Manifest manifest{};
+        manifest.voice.reference.path = "voice/ref.wav";
+        auto & files = manifest.talker.files;
+        files["llm_config.json"] = {};
+        for (const auto * name : {"tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"})
+            files[prefix + name] = {};
+        amph::detail::validate_talker_inventory(manifest);
+        for (const auto & member : files) {
+            auto incomplete = manifest;
+            incomplete.talker.files.erase(member.first);
+            rejects<runtime::InvalidRequestError>([&] { amph::detail::validate_talker_inventory(incomplete); },
+                                                 "incomplete Talker inventory admitted");
+        }
+        files["llm_config/config.json"] = {};
+        rejects<runtime::InvalidRequestError>([&] { amph::detail::validate_talker_inventory(manifest); },
+                                             "ambiguous LLM config admitted");
+        files.erase("llm_config.json");
+        amph::detail::validate_talker_inventory(manifest);
+        manifest.voice.reference.path = "voice/ref.flac";
+        rejects<runtime::InvalidRequestError>([&] { amph::detail::validate_talker_inventory(manifest); },
+                                             "FLAC Talker reference admitted");
+        manifest.voice.reference.path = "voice/ref.wav";
+        files[prefix.empty() ? "tokenizer/tokenizer.json" : "tokenizer.json"] = {};
+        rejects<runtime::InvalidRequestError>([&] { amph::detail::validate_talker_inventory(manifest); },
+                                             "ambiguous tokenizer admitted");
+    }
+}
+
 void verify_each_start() {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() /
@@ -193,7 +251,7 @@ void verify_each_start() {
     struct Cleanup {
         fs::path member;
         ~Cleanup() {
-            for (const auto & item : {member.parent_path() / "snapshot", member, member.parent_path()}) {
+            for (const auto & item : {member, member.parent_path()}) {
                 std::error_code error;
                 fs::remove(item, error);
                 if (error) std::cerr << "pin fixture cleanup: " << error.message() << '\n';
@@ -212,19 +270,37 @@ void verify_each_start() {
     const auto pin = owner.hex();
     write(original);
 #ifdef __linux__
-    const auto snapshot = root / "snapshot";
-    try {
-        amph::detail::snapshot_member(fs::canonical(path), snapshot);
-        write("{\"token\":2}");
-        std::ifstream reader(snapshot);
-        std::string bytes;
-        require(bool(std::getline(reader, bytes)) && bytes == original, "snapshot followed tokenizer overwrite");
-    } catch (const std::system_error & e) {
-        require((e.code().value() == EOPNOTSUPP || e.code().value() == ENOTTY) && fs::file_size(snapshot) == 0,
-                "snapshot failed for an unexpected reason or exposed unverified data");
-    }
-    rejects<std::system_error>([&] { amph::detail::snapshot_member(fs::canonical(path), snapshot); },
-                               "snapshot allowed replacement");
+    require(amph::detail::immutable_filesystem(SQUASHFS_MAGIC) &&
+            amph::detail::immutable_filesystem(0xE0F5E1E2UL) &&
+            !amph::detail::immutable_filesystem(EXT4_SUPER_MAGIC),
+            "read-only filesystem confused with mutable storage");
+    fs::permissions(path, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
+    amph::detail::pin_members({fs::canonical(path)})();
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    const int writer = ::open(path.c_str(), O_RDWR);
+    require(writer >= 0, "cannot open writable pin fixture");
+    auto mapping = ::mmap(nullptr, original.size(), PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
+    ::close(writer);
+    require(mapping != MAP_FAILED, "cannot map writable pin fixture");
+    rejects<std::runtime_error>([&] { amph::detail::pin_members({fs::canonical(path)}); },
+                                "existing shared writer admitted");
+    ::munmap(mapping, original.size());
+    auto stable = amph::detail::pin_members({fs::canonical(path)});
+    stable();
+    require(fs::hard_link_count(path) == 1 && std::distance(fs::directory_iterator(root),
+            fs::directory_iterator{}) == 1, "pinning duplicated model data");
+    const int attempt = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+    if (attempt >= 0) ::close(attempt);
+    require(attempt < 0, "leased member opened for writing");
+    rejects<std::runtime_error>(stable, "broken read lease remained trusted");
+    stable = {};
+    auto unchanged = amph::detail::pin_members({fs::canonical(path)});
+    const auto moved = fs::path(root.string() + "-moved");
+    fs::rename(root, moved);
+    fs::rename(moved, root);
+    rejects<std::runtime_error>(unchanged, "replaced then restored namespace remained trusted");
+    rejects<std::runtime_error>(unchanged, "restart consumed lease invalidation");
+    unchanged = {};
 #endif
     Trace t;
     int opened = 0;
@@ -236,7 +312,7 @@ void verify_each_start() {
         hash.update(bytes);
         if (hash.hex() != pin) throw runtime::InvalidRequestError("tokenizer changed");
         return test_bundle();
-    }, [&](std::shared_ptr<const amph::Bundle>) {
+    }, [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
         ++opened;
         return std::make_unique<Tiny>(t);
     });
@@ -249,6 +325,216 @@ void verify_each_start() {
         require(t.live == 1 && opened == i + 1, "verified restart failed");
         s->reset();
     }
+    for (size_t count : {2u, 399u, 400u, 401u}) {
+        std::vector<float> samples(count, .25f);
+        audio::write_pcm16_wav(path, 16000, 1, samples);
+        if (count < 400)
+            rejects<std::runtime_error>([&] { amph::detail::validate_talker_reference(path, 10.f); },
+                                        "short CAMPPlus window admitted");
+        else
+            amph::detail::validate_talker_reference(path, 10.f);
+    }
+    rejects<std::runtime_error>([&] { amph::detail::validate_talker_reference(path, .02499f); },
+                                "truncated reference below one CAMPPlus window admitted");
+    amph::detail::validate_talker_reference(path, .025f);
+    for (int rate : {16000, 24000}) {
+        audio::write_pcm16_wav(path, rate, 1, {rate == 16000 ? 0.f : .25f, 0.f});
+        rejects<runtime::InvalidRequestError>([&] { amph::detail::validate_talker_reference(path, 10.f); },
+                                             "silent or wrong-rate WAV admitted");
+    }
+}
+
+void fp8_admission() {
+    alignas(float) uint8_t storage[amph::detail::fp8_probe_bytes]{};
+    for (int sm : {86, 89, 120}) {
+        std::vector<size_t> batches;
+        amph::detail::probe_fp8(2, storage, [&](const amph::Fp8Projection & op) {
+            batches.push_back(op.batch);
+            auto kernel = sm == 86 ? amph::Fp8Kernel::WeightOnlyF32 : amph::Fp8Kernel::DynamicE4M3Mma;
+            return amph::Fp8CudaPlan{2, sm, kernel, amph::fp8_workspace_bytes(op, kernel)};
+        });
+        require(batches == std::vector<size_t>{1, 4}, "FP8 admission skipped a kernel image");
+    }
+    for (size_t failure : {1u, 4u}) {
+        rejects<std::runtime_error>([&] {
+            amph::detail::probe_fp8(2, storage, [&](const amph::Fp8Projection & op) {
+                if (op.batch == failure) throw std::runtime_error("unsupported architecture or missing image");
+                return amph::Fp8CudaPlan{2, 86, amph::Fp8Kernel::WeightOnlyF32, 0};
+            });
+        }, "planner failure ignored during admission");
+    }
+    rejects<std::runtime_error>([&] {
+        amph::detail::probe_fp8(2, storage, [](const amph::Fp8Projection &) {
+            return amph::Fp8CudaPlan{0, 89, amph::Fp8Kernel::DynamicE4M3Mma, 20};
+        });
+    }, "FP8 admission accepted a different device");
+}
+
+void exclusive_execution() {
+    Trace t;
+    auto acquire = amph::detail::exclusive_streams([bundle = test_bundle()] { return bundle; });
+    int uploads = 0;
+    auto open = [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
+        ++uploads;
+        return std::make_unique<Tiny>(t);
+    };
+    auto first = amph::detail::bind_session(acquire, open);
+    auto second = amph::detail::bind_session(acquire, open);
+    first->start_stream({});
+    rejects<std::runtime_error>([&] { second->start_stream({}); }, "duplicate weight allocation accepted");
+    require(t.live == 1 && uploads == 1 && first->conversation().duplex_active(),
+            "busy admission disturbed the owner or uploaded twice");
+    first->reset();
+    t.oom = true;
+    rejects<std::bad_alloc>([&] { second->start_stream({}); }, "prime failure was not propagated");
+    t.oom = false;
+    first->start_stream({});
+    first->finish_stream();
+    second->start_stream({});
+    require(uploads == 4 && t.live == 1, "exclusive execution leaked after OOM or EOF");
+    second->reset();
+    require(!t.live, "exclusive execution survived reset");
+}
+
+void startup_cancellation() {
+    Trace trace;
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    runtime::TaskRequest request;
+    request.cancel_flag = flag;
+    int opens = 0;
+    int cancel_at = 0;
+    auto s = amph::detail::bind_session([&] {
+        if (cancel_at == 0) flag->store(true);
+        return test_bundle();
+    }, [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest & current) {
+        ++opens;
+        auto stage = std::make_unique<Tiny>(trace);
+        require(current.cancel_flag == flag, "startup lost cancellation source");
+        if (cancel_at == 1) flag->store(true);
+        return stage;
+    });
+    for (; cancel_at < 2; ++cancel_at) {
+        flag->store(false);
+        rejects<runtime::TaskCancelled>([&] { s->start_stream(request); }, "cancelled startup succeeded");
+        require(opens == cancel_at && trace.live == 0 && !s->conversation().duplex_active(),
+                "cancelled startup allocated later stages or leaked state");
+    }
+    flag->store(false);
+    s->start_stream(request);
+    require(trace.live == 1 && opens == 2, "restart after startup cancellation failed");
+    s->reset();
+}
+
+void final_prime_cancellation() {
+    struct Prime final : Tiny {
+        std::atomic<bool> & flag;
+        int stop;
+        int & pushes;
+        Prime(Trace & trace, std::atomic<bool> & cancel, int stop, int & count)
+            : Tiny(trace), flag(cancel), stop(stop), pushes(count) {}
+        std::vector<amph::PerceptionFrame> push(const runtime::AudioChunk & chunk) override {
+            auto frames = Tiny::push(chunk);
+            if (++pushes == stop) flag.store(true);
+            return frames;
+        }
+        std::vector<amph::PerceptionFrame> finish() override {
+            auto frames = Tiny::finish();
+            flag.store(true);
+            return frames;
+        }
+        void text(std::string_view bytes, bool end) override {
+            require(!flag.load(), "cancelled encoder flush reached Talker");
+            Tiny::text(bytes, end);
+        }
+    };
+    Trace t;
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    runtime::TaskRequest request;
+    request.cancel_flag = flag;
+    auto acquire = amph::detail::exclusive_streams([bundle = test_bundle()] { return bundle; });
+    int stop = 0;
+    int pushes = 0;
+    auto open = [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
+        pushes = 0;
+        return std::make_unique<Prime>(t, *flag, stop, pushes);
+    };
+    auto s = amph::detail::bind_session(acquire, open);
+    auto other = amph::detail::bind_session(acquire, open);
+    for (int boundary : {38, 39}) {
+        stop = boundary;
+        rejects<runtime::TaskCancelled>([&] { s->start_stream(request); }, "cancelled prime committed");
+        require(pushes == boundary && !t.live && !t.ends && !s->conversation().duplex_active(),
+                "prime cancellation ran another push or retained execution");
+        flag->store(false);
+        stop = 0;
+        other->start_stream(request);
+        require(pushes == 39 && t.live == 1, "prime cancellation retained exclusive lease");
+        other->reset();
+    }
+    s->start_stream(request);
+    s->process_audio_chunk(blocks(0, {.25f}));
+    require(t.states.size() == 2, "restart inherited cancelled prime");
+    rejects<runtime::TaskCancelled>([&] { s->finish_stream(); }, "cancelled encoder flush succeeded");
+    require(!t.live && t.ends == 1 && !s->conversation().duplex_active(), "cancelled flush retained execution");
+}
+
+void tool_protocol_limits() {
+    struct Padded final : Tiny {
+        size_t bytes;
+        Padded(Trace & t, size_t size) : Tiny(t), bytes(size) {}
+        std::string decode(int32_t id) override {
+            auto fragment = Tiny::decode(id);
+            if (id == 3) fragment.resize(bytes - std::strlen("<tool_call></tool_call>"), ' ');
+            return fragment;
+        }
+    };
+    for (size_t bytes : {8192, 8193, 32768}) {
+        Trace t;
+        t.tool = t.speech_before_tool = true;
+        auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Padded>(t, bytes); });
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        require(call.output_artifacts.size() == (bytes == 8192 ? 1 : 0) &&
+                call.audio_output && call.audio_output->samples == std::vector<float>{.25f, .25f, .125f},
+                "envelope size boundary changed dispatch or lost speech");
+        if (bytes > 8192) {
+            const auto key = s->current_turn();
+            require(s->played_frames({key, 1}, 3) == amph::ControlStatus::Accepted &&
+                    s->current_turn().reply_id.empty(), "oversized call left a pending reply");
+            auto next = s->process_audio_chunk(blocks(5, {.75f, .75f}));
+            require(next.audio_output && next.audio_output->samples == std::vector<float>{.75f, .75f} &&
+                    s->current_turn().epoch == key.epoch && t.states.size() == 8,
+                    "oversized call stopped microphone or synthesis");
+        }
+        s->finish_stream();
+    }
+
+    Trace t;
+    t.tool = true;
+    auto s = session(t);
+    s->start_stream({});
+    // Denied calls also reserve their IDs. Grant the last available slot
+    // and keep that grant in force for the first over-budget call.
+    for (int i = 0; i < 128; ++i) {
+        t.tool_start = 4 * i + 1;
+        if (i == 127) s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(i == 0 ? blocks(0, {0, 0, 0}) : blocks(4 * i - 1, {0, 0, 0, 0}));
+        require(call.output_artifacts.size() == (i == 127 ? 1 : 0), "wrong last permitted call");
+    }
+    const auto epoch = s->current_turn().epoch;
+    auto yielded = s->process_audio_chunk(blocks(511, {-.5f, 0}));
+    require(yielded.output_artifacts.at(0).id == "studio.duplex.v1.yield", "last permitted call not active");
+    t.tool_start = 515;
+    auto rejected = s->process_audio_chunk(blocks(513, {.25f, 0, 0, 0}));
+    require(rejected.output_artifacts.empty() && rejected.audio_output &&
+            rejected.audio_output->samples == std::vector<float>{.25f, .25f, .125f} &&
+            s->played_frames({s->current_turn(), 1}, 3) == amph::ControlStatus::Accepted &&
+            s->current_turn().reply_id.empty(), "call limit lost playback or left a waiting call");
+    auto next = s->process_audio_chunk(blocks(517, {.75f, .75f}));
+    require(next.audio_output && next.audio_output->samples == std::vector<float>{.75f, .75f} &&
+            t.states.size() == 520 && s->current_turn().epoch == epoch, "call limit terminated microphone");
+    s->finish_stream();
 }
 
 void fusion_protocol() {
@@ -388,8 +674,171 @@ void fusion_protocol() {
             result.audio_output->samples == Row{.25f, .25f, .125f, .75f, .75f, .125f},
             "speech diverged from actual fusion embeddings across im_end and reopen");
 
-    script = {Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end, Tokens::im_start, 2,
-              Tokens::im_end, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad};
+    // The first im_end closes Fusion before the Talker tail is ready.
+    // Exercise EOF before and after that tail, with and without playback feedback.
+    for (int extra : {0, 1}) {
+        for (int acknowledged : {0, 1, 3}) {
+            script = {Tokens::im_start, 1, Tokens::im_end, Tokens::im_end, Tokens::pad, Tokens::pad};
+            delay = extra;
+            index = 0;
+            embedded.clear();
+            const auto starts = t.begins;
+            const auto releases = t.cancels;
+            s->start_stream({});
+            auto delta = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+            Row expected{.25f, .25f, extra ? .5f : .125f};
+            require(delta.audio_output && delta.audio_output->samples == expected &&
+                    embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::im_end},
+                    "closed channel embedded a repeated terminator or delayed the tail");
+            if (acknowledged)
+                require(s->played_frames({s->current_turn(), 1}, acknowledged) == amph::ControlStatus::Accepted,
+                        "repeated terminator lost playback control");
+            if (extra) expected.push_back(.125f);
+            result = s->finish_stream();
+            require(t.begins == starts + 1 && t.cancels == releases + 1 &&
+                    result.text_output && result.text_output->text == "a" &&
+                    result.audio_output && result.audio_output->samples == expected,
+                    "repeated terminator closed a reply twice or lost retained speech at EOF");
+        }
+    }
+    delay = 0;
+
+    script = {Tokens::im_start, 1, Tokens::im_end, Tokens::im_end, Tokens::im_start, 2};
+    index = 0;
+    embedded.clear();
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+    result = s->finish_stream();
+    require(result.text_output && result.text_output->text == "ab" && result.audio_output &&
+            result.audio_output->samples == Row{.25f, .25f, .125f, .75f, .75f, .125f},
+            "EOF replay lost the queued reply after a repeated terminator");
+
+    script = {Tokens::pad, Tokens::tool_call, Tokens::im_start, 1, Tokens::im_end, Tokens::pad};
+    index = 0;
+    embedded.clear();
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    auto stray = s->process_audio_chunk(blocks(0, {0}));
+    require(stray.output_artifacts.empty() && s->current_turn().reply_id.empty(),
+            "closed fusion prediction opened a tool envelope");
+    auto speech = s->process_audio_chunk(blocks(1, {0, 0, 0, 0}));
+    result = s->finish_stream();
+    require(embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::im_end} &&
+            speech.output_artifacts.empty() && result.text_output && result.text_output->text == "a" &&
+            result.audio_output && result.audio_output->samples == Row{.25f, .25f, .125f},
+            "stray tool marker swallowed the next open reply");
+
+    script = {Tokens::pad, Tokens::im_start, 1, 2, Tokens::im_end, Tokens::pad};
+    index = 0;
+    embedded.clear();
+    s->start_stream({});
+    auto first_patch = s->process_audio_chunk(blocks(0, {0, 0, 0}));
+    require(first_patch.audio_output && first_patch.audio_output->samples == Row{.25f, .25f} &&
+            t.pulls == std::vector<int64_t>{3, 4}, "empty pull postponed first available speech");
+    s->process_audio_chunk(blocks(3, {0, 0}));
+    result = s->finish_stream();
+    require(result.audio_output && result.audio_output->samples == Row{.25f, .25f, .75f, .75f, .125f} &&
+            t.pulls.at(2) == 6, "patch cadence was not anchored to first available text");
+
+    script = {Tokens::im_start, 1, Tokens::pad, 2, Tokens::im_end, Tokens::pad};
+    index = 0;
+    embedded.clear();
+    s->start_stream({});
+    auto paused = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+    require(s->current_turn().reply_id == "r1" && s->pending_playback().size() == 1 &&
+            paused.partial_text && paused.partial_text->text == "ab" &&
+            embedded == std::vector<int32_t>{Tokens::im_start, 1, 2, Tokens::im_end},
+            "open fusion reply lost continuation across pad");
+    result = s->finish_stream();
+    require(result.audio_output && result.audio_output->samples == Row{.25f, .25f, .75f, .75f, .125f},
+            "padding drained the talker before continuation");
+
+    for (bool granted : {false, true}) {
+        script = {Tokens::im_start, Tokens::tool_call, 4, Tokens::pad, 5, Tokens::tool_call_end};
+        index = 0;
+        embedded.clear();
+        s->start_stream({});
+        if (granted) s->grant_tools({{"ping", {}}});
+        auto service = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+        require(embedded == std::vector<int32_t>{Tokens::im_start, Tokens::tool_call, 4, 5} &&
+                (!service.partial_text || service.partial_text->text.empty()) && !service.audio_output &&
+                service.output_artifacts.size() == (granted ? 1 : 0) &&
+                (!granted || service.output_artifacts.front().meta.at("name") == "ping"),
+                "padding exposed tool bytes or lost the service boundary");
+        auto final = s->finish_stream();
+        require((!final.text_output || final.text_output->text.empty()) &&
+                (!final.audio_output || final.audio_output->samples.empty()), "tool fragments reached speech at EOF");
+    }
+
+    for (int played : {0, 1, 3}) {
+        // A pad inside an open channel still permits a tool-only call.
+        script = {Tokens::im_start, played ? 1 : Tokens::pad, Tokens::tool_call, 3, Tokens::tool_call_end,
+                  Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::im_end,
+                  Tokens::im_start, 2, Tokens::im_end, Tokens::pad};
+        index = 0;
+        embedded.clear();
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto service = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+        const auto old = s->current_turn();
+        require(service.output_artifacts.size() == 1 && old.reply_id == "r1" &&
+                (played ? service.audio_output && service.audio_output->samples == Row{.25f, .25f, .125f}
+                        : !service.audio_output), "invalid tool feedback playback fixture");
+        int64_t seq = 1;
+        if (played)
+            require(s->played_frames({old, seq++}, played) == amph::ControlStatus::Accepted,
+                    "tool speech acknowledgement failed");
+        s->accept_tool_result({service.output_artifacts.front().meta.at("call_id"), "ok"});
+        ++seq;
+        auto terminal = s->process_audio_chunk(blocks(5, {0, 0, 0, 0}));
+        require(embedded.back() == Tokens::tool_response_end && !terminal.audio_output &&
+                terminal.output_artifacts.empty(), "tool response did not terminate silently");
+        if (played == 1) {
+            auto spans = s->pending_playback();
+            require(spans.size() == 1 && spans.front().played == 1 && spans.front().published == 3 &&
+                    s->interrupt_output({old, seq}, 1) == amph::ControlStatus::Accepted,
+                    "terminal feedback lost unplayed speech");
+            result = s->finish_stream();
+            require(result.audio_output && result.audio_output->samples == Row{.25f},
+                    "terminal feedback cut lost the played prefix");
+        } else {
+            require(s->pending_playback().empty() && s->current_turn().reply_id.empty() &&
+                    s->interrupt_output({old, seq}, played) == amph::ControlStatus::Stale,
+                    "silent tool completion left a stale interruption target");
+            auto next = s->process_audio_chunk(blocks(9, {0, 0, 0, 0}));
+            require(next.audio_output && next.audio_output->samples == Row{.75f, .75f} &&
+                    s->current_turn().reply_id == "r2", "completed call muted the next reply");
+            result = s->finish_stream();
+            const Row expected = played ? Row{.25f, .25f, .125f, .75f, .75f, .125f} : Row{.75f, .75f, .125f};
+            require(result.audio_output && result.audio_output->samples == expected,
+                    "silent tool completion changed retained playback");
+        }
+    }
+
+    script = {Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end, Tokens::pad,
+              Tokens::pad, Tokens::pad, Tokens::pad, Tokens::im_end, Tokens::im_end,
+              Tokens::im_start, 2, Tokens::im_end};
+    index = 0;
+    embedded.clear();
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    auto service_prefix = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0}));
+    auto service_key = s->current_turn();
+    require(s->played_frames({service_key, 1}, 1) == amph::ControlStatus::Accepted, "missing tool prefix");
+    s->accept_tool_result({service_prefix.output_artifacts.at(0).meta.at("call_id"), "ok"});
+    s->process_audio_chunk(blocks(5, {0, 0, 0, 0, 0, 0, 0, 0}));
+    auto spans = s->pending_playback();
+    require(spans.size() == 2 && spans.front().played == 1 && spans.back().base == 3 &&
+            s->played_frames({service_key, 3}, 3) == amph::ControlStatus::Accepted &&
+            s->current_turn().reply_id == "r2", "repeated tool terminator lost the outstanding playback span");
+    result = s->finish_stream();
+    require(result.text_output && result.text_output->text == "ab" && result.audio_output &&
+            result.audio_output->samples == Row{.25f, .25f, .125f, .75f, .75f, .125f},
+            "repeated tool terminator changed speech across feedback and EOF");
+
+    script = {Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end, Tokens::im_start, 1,
+              Tokens::im_end, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad, Tokens::pad,
+              Tokens::im_start, 2, Tokens::im_end};
     index = 0;
     embedded.clear();
     delay = 2;
@@ -397,15 +846,19 @@ void fusion_protocol() {
     s->grant_tools({{"ping", {}}});
     auto call = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0, 0, 0, 0, 0}));
     require(call.partial_text && call.partial_text->text == "a" && call.output_artifacts.size() == 1 &&
-            embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end,
-                                             Tokens::im_start, 2, Tokens::im_end},
-            "lag opening or delayed service envelope changed fusion chronology");
+            embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end},
+            "speculative continuation entered fusion during delayed speech");
     s->accept_tool_result({call.output_artifacts.front().meta.at("call_id"), "ok"});
-    s->process_audio_chunk(blocks(9, {0, 0, 0, 0}));
+    auto feedback = s->process_audio_chunk(blocks(9, {0, 0, 0, 0}));
+    require((!feedback.partial_text || feedback.partial_text->text.empty()) && !feedback.audio_output &&
+            embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::tool_call, 3, Tokens::tool_call_end,
+                Tokens::im_start, Tokens::tool_response, 11, Tokens::tool_response_end},
+            "speech resumed before correlated feedback reached fusion");
+    s->process_audio_chunk(blocks(13, {0, 0}));
     result = s->finish_stream();
     require(result.text_output && result.text_output->text == "ab" && result.audio_output &&
             result.audio_output->samples == Row{.25f, .25f, .5f, .5f, .125f, .75f, .75f, .125f},
-            "completed service envelope discarded delayed predictions");
+            "continuation did not originate after tool feedback");
 
     script = {Tokens::im_start, 1, 1, 1, 2, 1, Tokens::im_end, Tokens::pad};
     delay = 0;
@@ -422,6 +875,28 @@ void fusion_protocol() {
             resumed.partial_text && resumed.partial_text->text == "a" && result.audio_output &&
             result.audio_output->samples == Row{.25f, .25f, .25f, .125f},
             "consumed embedding swallowed immediate resume or generated text");
+
+    for (bool buffered_eof : {false, true}) {
+        script = {Tokens::im_start, 1, 1, 1, 2, 1, Tokens::im_end, Tokens::pad};
+        index = 0;
+        embedded.clear();
+        s->start_stream({});
+        s->process_audio_chunk(blocks(0, {0, 0, 0}));
+        auto original = s->current_turn();
+        require(s->interrupt_output({original, 1}, 1) == amph::ControlStatus::Accepted &&
+                s->resume_output({original, 2}) == amph::ControlStatus::Accepted,
+                "yield fixture did not resume immediately");
+        const auto pulls = t.pulls.size();
+        const auto cancels = t.cancels;
+        auto event = s->process_audio_chunk(buffered_eof ? blocks(3, {-.5f}) : blocks(3, {-.5f, 0, 0, 0}));
+        result = s->finish_stream();
+        const auto & artifacts = buffered_eof ? result.output_artifacts : event.output_artifacts;
+        require(artifacts.size() == 1 && artifacts.front().id == "studio.duplex.v1.yield" &&
+                t.cancels == cancels + 1 && t.pulls.size() == pulls &&
+                embedded == std::vector<int32_t>{Tokens::im_start, 1, 1} &&
+                !event.audio_output && result.audio_output && result.audio_output->samples == Row{.25f},
+                "one-frame yield on resume was ignored or leaked cancelled speech");
+    }
 
     script = {Tokens::im_start, 1, 1, 1, 2, 2, 2, Tokens::im_start, 1, Tokens::im_end};
     index = 0;
@@ -445,6 +920,9 @@ namespace asr = models::nemotron_asr;
 // during silence. A cold encoder therefore cannot match the primed reference.
 void encoder_prime() {
     core::ExecutionContext context(core::BackendConfig{core::BackendType::Cpu, 0, 1});
+    rejects<std::runtime_error>([&] {
+        amph::detail::confirm_device(core::BackendConfig{core::BackendType::Cuda, 0, 1}, context);
+    }, "CPU execution admitted as CUDA");
     auto model = std::make_shared<asr::NemotronASRAssets>();
     auto & config = model->config;
     config.encoder.layers = 1;
@@ -493,9 +971,13 @@ void encoder_prime() {
 
     struct Hearing final : Tiny {
         amph::detail::PerceptionStream & encoder;
-        Hearing(Trace & trace, amph::detail::PerceptionStream & source) : Tiny(trace), encoder(source) {}
-        void reset() override { Tiny::reset(); encoder.reset(); }
+        int64_t & received;
+        Hearing(Trace & trace, amph::detail::PerceptionStream & source, int64_t & count)
+            : Tiny(trace), encoder(source), received(count) {}
+        void reset() override { Tiny::reset(); encoder.reset(); received = 0; }
         std::vector<amph::PerceptionFrame> push(const runtime::AudioChunk & chunk) override {
+            require(chunk.start_sample == received, "encoder input origin or continuity changed");
+            received += static_cast<int64_t>(chunk.samples.size());
             return encoder.push(chunk);
         }
         std::vector<amph::PerceptionFrame> finish() override { return encoder.finish(); }
@@ -505,11 +987,12 @@ void encoder_prime() {
     };
 
     Trace t;
+    int64_t received = 0;
     amph::detail::PerceptionStream stream(model, weights, context);
-    auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Hearing>(t, stream); });
+    auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Hearing>(t, stream, received); });
     asr::NemotronFastConformerEncoderRuntime offline(model, weights, context, 128 * 1024 * 1024);
     asr::NemotronFrontend frontend(model);
-    for (float impulse : {1.f, 0.f, 1.f}) {
+    auto compare_source = [&](float impulse) {
         auto input = blocks(0, {impulse, 0, 0});
         std::vector<float> full(77 * hop);
         full.insert(full.end(), input.samples.begin(), input.samples.end());
@@ -521,20 +1004,45 @@ void encoder_prime() {
         require(reference.valid_frames == 80 && reference.values.at(152) > reference.values.at(0) + 1,
                 "offline convolution did not distinguish cold and primed state");
         s->start_stream({});
+        require(received == (76 + 1) * hop && t.states.empty(), "expected 76 private frames and one lag block");
         for (size_t i = 0; i < input.samples.size(); i += 317) {
             auto end = std::min(i + 317, input.samples.size());
             s->process_audio_chunk({16000, 1, static_cast<int64_t>(i),
                 std::vector<float>(input.samples.begin() + i, input.samples.begin() + end)});
+            require(t.states.size() == 2 * ((hop + end) / (2 * hop)),
+                    "old PCM tail or extra lag shifted incremental encoder output");
         }
         s->finish_stream();
         require(t.states.size() == 4, "prime exposed private frames");
         for (size_t i = 0; i < t.states.size(); ++i)
             require(std::abs(t.states[i] + 40 - reference.values.at(2 * (76 + i))) < .005f,
                     "offline and primed encoder differ after start or source change");
-    }
+    };
+    for (float impulse : {1.f, 0.f, 1.f}) compare_source(impulse);
+
+    s->start_stream({});
+    auto old = blocks(0, {1.f});
+    old.samples.resize(hop + 317, .75f);
+    s->process_audio_chunk(old);
+    require(t.states.size() == 2 && received == 78 * hop + 317,
+            "source switch did not leave a partial block after the first encoder pair");
+    s->reset();
+    require(!s->conversation().duplex_active() && !t.live && t.states.size() == 2,
+            "reset drained the abandoned PCM tail or kept the source active");
+    compare_source(0.f);
 }
 
 void profile() {
+    amph::TrustedPackage inventory;
+    inventory.files = {{"thinker/model.safetensors", 5000000000ULL, {}},
+                       {"perception/model.safetensors", 2000000000ULL, {}},
+                       {"talker/model.safetensors", 4000000000ULL, {}}, {"voice.wav", 1000, {}}};
+    require(amph::detail::resident_plan(inventory).resident_bytes == 11000000000ULL,
+            "memory plan missed a stage, counted voice or truncated weights");
+    rejects<runtime::InvalidRequestError>([] { amph::detail::resident_plan({}); }, "empty model priced as zero");
+    const auto spec = model_spec::load_spec(model_spec::default_contract_spec_path(amph::ModelEntry::family));
+    require(spec.require("schema_version").as_i64() == 1 && spec.require("capabilities").as_object().empty() &&
+            !spec.require("ui").require("docs").as_array().empty(), "invalid production schema or invented capability");
     auto loader = amph::make_amphionlive_loader();
     auto contract = runtime::require_model_contract(amph::ModelEntry::family);
     auto tasks = loader->advertised_capabilities().supported_tasks;
@@ -565,6 +1073,84 @@ void profile() {
                                           "stereo silently mixed");
     s->reset();
     require(!t.live, "reset leaked execution");
+}
+
+void lazy_installation() {
+    int calls = 0;
+    const auto path = std::filesystem::temp_directory_path().root_path() / "amphionlive.bundle.json";
+    auto loader = amph::detail::make_loader([&] {
+        ++calls;
+        auto entry = io::json::parse(R"({"id":"alias","family":"amphionlive_9b_fp8","task":"s2s","mode":"streaming","path":")" +
+                                     path.generic_string() + "\"}");
+        return amph::PackageBinding{{"installed", path}, {}, std::move(entry)};
+    });
+    runtime::ModelLoadRequest request;
+    request.model_path = path;
+    request.family_hint = "haru";
+    require(!loader->can_load(request) && !loader->advertised_capabilities().supported_tasks.empty() && !calls,
+            "unrelated model selection opened AmphionLive");
+    request.family_hint = amph::ModelEntry::family;
+    try {
+        loader->inspect(request);
+        throw std::runtime_error("unauthorized catalog alias accepted");
+    } catch (const std::runtime_error & error) {
+        require(calls == 1 && std::string(error.what()) == "AmphionLive: ModelEntry does not match local installation",
+                "catalog ID mismatch did not stop selection before file access");
+    }
+}
+
+void streaming_input() {
+    Trace t;
+    auto s = session(t);
+    auto chunk = blocks(0, {.25f, 0, 0});
+    runtime::TaskRequest request;
+    for (bool buffered : {false, true}) {
+        request.audio_input = runtime::AudioBuffer{16000, 1, {}};
+        if (buffered) request.audio_input->samples = chunk.samples;
+        s->prepare(runtime::build_preparation_request(request));
+        s->start_stream(request);
+        require(t.states.empty(), "input recording was processed before the first chunk");
+        s->process_audio_chunk(chunk);
+        auto result = s->finish_stream();
+        require(t.states.size() == 4 && result.text_output && result.text_output->text == "a" &&
+                result.audio_output && result.audio_output->sample_rate == 48000 &&
+                result.audio_output->samples == std::vector<float>{.25f, .25f, .125f},
+                "streaming recording was repeated or lost");
+    }
+    for (const auto & input : {runtime::AudioBuffer{24000, 1, {}}, runtime::AudioBuffer{16000, 2, {0, 0}}}) {
+        request.audio_input = input;
+        rejects<runtime::InvalidRequestError>([&] { s->start_stream(request); }, "invalid stream format accepted");
+    }
+}
+
+void utf8_tail() {
+    struct Split final : Tiny {
+        amph::detail::TalkerText frontend;
+        int index = 0;
+        std::string & spoken;
+        Split(Trace & trace, std::string & text) : Tiny(trace), spoken(text) {}
+        std::string decode(int32_t) override {
+            if (++index == 1) return "a";
+            return index == 2 ? "\xE2\x82" : "\xAC";
+        }
+        void text(std::string_view bytes, bool end) override {
+            frontend.push(bytes, end);
+            spoken.append(bytes);
+            Tiny::text(bytes, end);
+        }
+    };
+    for (bool complete : {false, true}) {
+        Trace t;
+        std::string spoken;
+        auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Split>(t, spoken); });
+        s->start_stream({});
+        s->process_audio_chunk(complete ? blocks(0, {.25f, .25f, .25f}) : blocks(0, {.25f, .25f}));
+        auto result = s->finish_stream();
+        const std::string expected = complete ? "a\xE2\x82\xAC" : "a\xEF\xBF\xBD";
+        require(spoken == expected && result.text_output && result.text_output->text == expected &&
+                result.audio_output && result.audio_output->samples == std::vector<float>{.25f, .25f, .75f, .75f, .125f},
+                "split UTF-8 lost speech or diverged from Turns");
+    }
 }
 
 void clocks() {
@@ -628,6 +1214,131 @@ void empty_chunk_cancel() {
             "restart after empty cancellation did not start at zero");
 }
 
+void zero_cut_format() {
+    Trace t;
+    auto s = session(t);
+    for (bool manual : {true, false}) {
+        for (bool before_patch : {true, false}) {
+            s->start_stream({});
+            auto event = s->process_audio_chunk(before_patch ? blocks(0, {.25f}) : blocks(0, {.25f, .25f, .25f}));
+            require(bool(event.audio_output) != before_patch, "incorrect cut fixture");
+            if (manual) {
+                s->conversation().interrupt_output(0);
+            } else {
+                auto cut = s->process_audio_chunk(blocks(before_patch ? 1 : 3, {-.5f, 0}));
+                require(cut.output_artifacts.at(0).id == "studio.duplex.v1.yield", "missing zero-frame yield");
+            }
+            auto result = s->finish_stream();
+            require(result.audio_output && result.audio_output->sample_rate == 48000 &&
+                    result.audio_output->channels == 1 && result.audio_output->samples.empty(),
+                    "zero-frame cut dropped output format or retained discarded speech");
+        }
+    }
+}
+
+void io_failure_cleanup() {
+    Trace t;
+    auto acquire = amph::detail::exclusive_streams([bundle = test_bundle()] { return bundle; });
+    auto open = [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
+        return std::make_unique<Tiny>(t);
+    };
+    auto s = amph::detail::bind_session(acquire, open);
+    auto other = amph::detail::bind_session(acquire, open);
+    s->set_stream_event_sink([](const runtime::StreamEvent & event) {
+        if (event.audio_output) throw std::ios_base::failure("output disconnected");
+    });
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f}));
+    rejects<std::ios_base::failure>([&] { s->finish_stream(); }, "sink failure not propagated");
+    require(!t.live && !s->conversation().duplex_active(), "failed drain retained execution");
+    other->start_stream({});
+    other->reset();
+
+    // A reader failure outside the session requires the runner to reset it.
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f}));
+    s->set_stream_event_sink(nullptr);
+    require(t.live == 1, "ordinary unsubscription aborted input");
+    runtime::IStreamingVoiceTaskSession & task = *s;
+    task.reset();
+    other->start_stream({});
+    require(t.live == 1, "explicit abort did not release the lease");
+    other->reset();
+}
+
+void disconnect_cleanup() {
+    Trace t;
+    auto s = session(t);
+    for (bool with_sink : {false, true}) {
+        runtime::TaskRequest request;
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        request.cancel_flag = cancel;
+        if (with_sink) s->set_stream_event_sink([](const runtime::StreamEvent &) {});
+        s->start_stream(request);
+        auto event = s->process_audio_chunk(blocks(0, {.25f, .25f, .25f}));
+        require(t.live == 1 && event.audio_output, "disconnect fixture not streaming");
+        s->set_stream_event_sink(nullptr);
+        require(t.live == 1 && s->conversation().duplex_active(), "callback removal cancelled active input");
+        auto next = s->process_audio_chunk(blocks(3, {.25f, .25f}));
+        require(next.audio_output && next.audio_output->samples == std::vector<float>{.5f, .5f},
+                "callback removal lost returned audio");
+        if (with_sink) {
+            cancel->store(true);
+            s->set_stream_event_sink(nullptr);
+        } else {
+            s->reset();
+        }
+        require(!t.live && !s->conversation().duplex_active() && !t.ends, "cancellation retained stages or drained input");
+        rejects<runtime::InvalidRequestError>([&] { s->process_audio_chunk(blocks(5, {0})); },
+                                               "disconnected stream still accepted PCM");
+    }
+}
+
+void control_limits() {
+    using Status = amph::ControlStatus;
+    Trace t;
+    auto s = session(t);
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f}));
+    int64_t seq = 0;
+    for (int i = 1; i <= 4096; ++i) {
+        auto key = s->current_turn();
+        require(s->interrupt_output({key, ++seq}, 0) == Status::Accepted, "zero prefix rejected");
+        auto status = s->resume_output({key, ++seq});
+        require(status == (i == 4096 ? Status::Stale : Status::Accepted), "unbounded zero-length resumes");
+    }
+    require(t.cancels == 4096 && t.states.size() == 2, "control budget advanced hearing or allocated extra speech");
+    s->reset();
+    t.tool = true;
+    t.tool_start = 4093;
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    auto input = blocks(0, {});
+    input.samples.resize(4095 * hop);
+    auto last = s->process_audio_chunk(input);
+    require(t.states.size() == 4096 && t.previous.back() == 3 && last.output_artifacts.empty(),
+            "exhausted context exposed executable tool");
+    require(s->finish_stream().output_artifacts.empty(), "exhausted tool escaped through drain");
+    t.tool_start = 4087;
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    require(s->process_audio_chunk(input).output_artifacts.empty(),
+            "large chunk exposed a call without response capacity at delivery");
+    s->finish_stream();
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    input.samples.resize(4089 * hop);
+    auto call = s->process_audio_chunk(input);
+    const auto id = call.output_artifacts.at(0).meta.at("call_id");
+    rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "large"}); },
+                                         "oversized feedback acknowledged");
+    s->accept_tool_result({id, "ok"});
+    s->process_audio_chunk(blocks(4089, {0, 0, 0, 0, 0, 0}));
+    require(t.previous.at(4090) == Tokens::tool_call_end && t.previous.at(4094) == Tokens::tool_response_end,
+            "oversized feedback consumed command or damaged retry");
+    s->finish_stream();
+}
+
 void playback() {
     Trace t;
     auto s = session(t);
@@ -674,6 +1385,7 @@ void delayed_playback() {
                 "draining speech lost thinker history or mixed replies");
         auto key = s->current_turn();
         require(key.reply_id == "r1", "synthesis completion retired unplayed reply");
+        require(t.cancels == 1, "completed synthesis retained caches while awaiting playback");
         if (played) {
             require(s->played_frames({key, 1}, played) == Status::Accepted, "late playback feedback rejected");
             if (played == 1) {
@@ -700,6 +1412,60 @@ void delayed_playback() {
     }
 }
 
+void conversation_playback() {
+    using Status = amph::ControlStatus;
+    Trace t;
+    auto s = session(t);
+    auto & conversation = s->conversation();
+    runtime::IStreamingVoiceTaskSession & task = *s;
+    require(!dynamic_cast<chat::IConversationSession *>(&task), "raw chat controls bypass playback state");
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f, .75f, .25f}));
+    auto old = s->current_turn();
+    const auto pulls = t.pulls.size();
+    conversation.interrupt_output(1);
+    auto muted = s->process_audio_chunk(blocks(3, {.75f, .75f}));
+    require(t.cancels == 1 && t.pulls.size() == pulls && t.states.size() == 6 &&
+            !muted.audio_output && !muted.partial_text, "conversation cut left Talker running");
+    conversation.resume_output();
+    auto fresh = s->current_turn();
+    require(t.begins == 2 && fresh.reply_id != old.reply_id &&
+            s->interrupt_output({old, 3}, 0) == Status::Stale, "conversation resumed old reply");
+    auto delta = s->process_audio_chunk(blocks(5, {.75f, .25f}));
+    require(delta.audio_output && delta.audio_output->samples == std::vector<float>{.75f, .75f} &&
+            s->pending_playback().at(0).base == 1 &&
+            s->interrupt_output({fresh, 3}, 1) == Status::Accepted, "conversation resume cursor mismatch");
+    auto result = s->finish_stream();
+    require(result.audio_output && result.audio_output->samples == std::vector<float>{.25f, .75f},
+            "conversation retained cancelled tail");
+
+    t.consecutive = true;
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0, 0, 0}));
+    require(s->played_frames({s->current_turn(), 1}, 1) == Status::Accepted, "prefix not acknowledged");
+    rejects<runtime::InvalidRequestError>([&] { conversation.interrupt_output(0); }, "rewound played prefix");
+    rejects<runtime::InvalidRequestError>([&] { conversation.interrupt_output(6); }, "cut beyond publication");
+    conversation.interrupt_output(4);
+    require(s->current_turn().reply_id == "r2" &&
+            s->resume_output({s->current_turn(), 3}) == Status::Accepted, "absolute cut targeted wrong span");
+    conversation.interrupt_output(4);
+    result = s->finish_stream();
+    require(result.audio_output && result.audio_output->samples == std::vector<float>{.25f, .25f, .125f, .75f},
+            "conversation cut crossed queued reply boundary incorrectly");
+
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    runtime::TaskRequest request;
+    request.cancel_flag = flag;
+    t.consecutive = false;
+    s->start_stream(request);
+    s->process_audio_chunk(blocks(0, {.25f, .75f, .25f}));
+    conversation.interrupt_output(1);
+    const auto starts = t.begins;
+    flag->store(true);
+    rejects<runtime::TaskCancelled>([&] { conversation.resume_output(); }, "conversation resumed cancelled request");
+    require(!t.live && !conversation.duplex_active() && t.begins == starts, "conversation retained cancelled stream");
+}
+
 void queued_playback() {
     using Status = amph::ControlStatus;
     for (bool acknowledge : {false, true}) {
@@ -710,11 +1476,17 @@ void queued_playback() {
         auto both = s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0, 0, 0}));
         require(both.audio_output && both.audio_output->samples ==
                 std::vector<float>{.25f, .25f, .125f, .75f, .75f}, "second reply blocked without feedback");
-        auto first = s->current_turn();
-        require(first.reply_id == "r1", "first reply retired before first feedback");
+        auto spans = s->pending_playback();
+        require(spans.size() == 2 && spans[0].key.reply_id == "r1" && spans[1].key.reply_id == "r2" &&
+                spans[0].base == 0 && spans[0].published == 3 && spans[1].base == spans[0].published &&
+                spans[1].published == 2 && spans[1].played == 0, "missing playback boundaries");
+        auto first = spans.front().key;
+        require(first.reply_id == "r1" && s->current_turn().reply_id == first.reply_id,
+                "first reply retired before first feedback");
         require(s->played_frames({first, 1}, 4) == Status::InvalidCursor, "cursor crossed reply boundary");
         if (acknowledge) {
-            require(s->played_frames({first, 1}, 3) == Status::Accepted, "queued acknowledgement rejected");
+            require(s->played_frames({first, 1}, spans.front().published) == Status::Accepted,
+                    "queued acknowledgement rejected");
             auto second = s->current_turn();
             require(second.reply_id == "r2" && s->interrupt_output({first, 2}, 1) == Status::Stale &&
                     s->interrupt_output({second, 2}, 1) == Status::Accepted, "queued control sequence mismatch");
@@ -785,6 +1557,226 @@ void terminal_yield() {
             "yield on last context position lost prefix or marked exhausted fusion");
 }
 
+void cancelled_resume() {
+    Trace t;
+    auto s = session(t);
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    runtime::TaskRequest request;
+    request.cancel_flag = flag;
+    s->start_stream(request);
+    s->process_audio_chunk(blocks(0, {.25f, .25f, .25f}));
+    const auto key = s->current_turn();
+    require(s->interrupt_output({key, 1}, 1) == amph::ControlStatus::Accepted && t.begins == 1,
+            "cancelled resume fixture did not interrupt speech");
+    flag->store(true);
+    rejects<runtime::TaskCancelled>([&] { s->resume_output({key, 2}); }, "cancelled request resumed");
+    require(t.begins == 1 && !t.live && !s->conversation().duplex_active() && !t.ends,
+            "cancelled resume ran prompt prefill, drained or retained execution");
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f}));
+    require(t.begins == 2 && s->current_turn().epoch != key.epoch, "restart after cancelled resume failed");
+    s->reset();
+}
+
+void tool_submission_rollback() {
+    struct Encoder final : Tiny {
+        using Tiny::Tiny;
+        std::vector<int32_t> encode(const std::string & result) override {
+            if (result == "cancelled") throw std::logic_error("encoded cancelled result");
+            if (result == "oom") throw std::bad_alloc();
+            return Tiny::encode(result);
+        }
+    };
+    Trace t;
+    t.tool = t.speech_before_tool = true;
+    auto acquire = amph::detail::exclusive_streams([bundle = test_bundle()] { return bundle; });
+    auto open = [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
+        return std::make_unique<Encoder>(t);
+    };
+    auto s = amph::detail::bind_session(acquire, open);
+    auto other = amph::detail::bind_session(acquire, open);
+    for (bool cancel : {true, false}) {
+        auto flag = std::make_shared<std::atomic<bool>>(false);
+        runtime::TaskRequest request;
+        request.cancel_flag = flag;
+        s->start_stream(request);
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        const auto id = call.output_artifacts.at(0).meta.at("call_id");
+        auto old = s->current_turn();
+        require(s->played_frames({old, 1}, 1) == amph::ControlStatus::Accepted, "tool prefix rejected");
+        if (cancel) {
+            flag->store(true);
+            rejects<runtime::TaskCancelled>([&] { s->accept_tool_result({id, "cancelled"}); },
+                                            "accepted cancelled tool result");
+        } else {
+            rejects<std::bad_alloc>([&] { s->accept_tool_result({id, "oom"}); }, "encoding OOM swallowed");
+        }
+        require(!t.live && !s->conversation().duplex_active() && !t.ends, "failed submission retained execution");
+        other->start_stream({});
+        other->reset();
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto retry = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "ok"}); }, "old call accepted");
+        auto key = s->current_turn();
+        require(key.epoch != old.epoch && s->played_frames({key, 1}, 1) == amph::ControlStatus::Accepted,
+                "restart inherited command sequence");
+        s->accept_tool_result({retry.output_artifacts.at(0).meta.at("call_id"), "ok"});
+        require(s->interrupt_output({key, 3}, 1) == amph::ControlStatus::Accepted,
+                "tool acceptance did not advance both control sequences once");
+        s->reset();
+    }
+}
+
+void playback_rollback() {
+    Trace t;
+    t.consecutive = true;
+    auto acquire = amph::detail::exclusive_streams([bundle = test_bundle()] { return bundle; });
+    auto open = [&](std::shared_ptr<const amph::Bundle>, const runtime::TaskRequest &) {
+        return std::make_unique<Tiny>(t);
+    };
+    auto s = amph::detail::bind_session(acquire, open);
+    auto other = amph::detail::bind_session(acquire, open);
+    for (int fail_after : {-1, 0, 1}) {
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        runtime::TaskRequest request;
+        request.cancel_flag = cancel;
+        s->start_stream(request);
+        s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0}));
+        const amph::TurnCommand ack{s->current_turn(), 1};
+        require(s->pending_playback().at(0).published == 3, "missing final acknowledgement fixture");
+        if (fail_after < 0) {
+            cancel->store(true);
+            rejects<runtime::TaskCancelled>([&] { s->played_frames(ack, 3); }, "cancelled playback accepted");
+        } else {
+            // The local command and ReplyDone each copy the 64-byte session ID.
+            rejects<std::bad_alloc>([&] {
+                allocations_before_failure = fail_after;
+                s->played_frames(ack, 3);
+                allocations_before_failure = -1;
+            }, "playback allocation failure not propagated");
+        }
+        require(!t.live && !s->conversation().duplex_active() && !t.ends, "failed ack retained execution");
+        other->start_stream({});
+        other->reset();
+        s->start_stream({});
+        s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0}));
+        require(s->played_frames(ack, 3) == amph::ControlStatus::Stale &&
+                s->played_frames({s->current_turn(), 1}, 3) == amph::ControlStatus::Accepted,
+                "ack rollback leaked cursor or sequence into restart");
+        s->reset();
+    }
+}
+
+void cancelled_synthesis() {
+    struct Cancelling final : Tiny {
+        std::atomic<bool> & flag;
+        Cancelling(Trace & t, std::atomic<bool> & cancel) : Tiny(t), flag(cancel) {}
+        runtime::AudioBuffer pull() override {
+            auto patch = Tiny::pull();
+            if (trace.tool ? flushed : !patch.samples.empty()) flag.store(true);
+            return patch;
+        }
+    };
+    for (bool tool : {false, true}) {
+        Trace t;
+        t.tool = tool;
+        t.tool_start = 3;
+        auto flag = std::make_shared<std::atomic<bool>>(false);
+        runtime::TaskRequest request;
+        request.cancel_flag = flag;
+        auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Cancelling>(t, *flag); });
+        int published = 0;
+        s->set_stream_event_sink([&](const runtime::StreamEvent & event) {
+            if (event.audio_output || !event.output_artifacts.empty()) ++published;
+        });
+        s->start_stream(request);
+        if (tool) {
+            s->grant_tools({{"ping", {}}});
+            // Speech starts on frame 2; tool_call_end and the final pull coincide on frame 5.
+            rejects<runtime::TaskCancelled>([&] { s->process_audio_chunk(blocks(0, {0, .25f, 0, 0, 0})); },
+                                            "cancelled last pull published tool call");
+            require(t.pulls.back() == 6 && !t.cancels, "cancelled tool tail committed");
+        } else {
+            s->process_audio_chunk(blocks(0, {.25f}));
+            rejects<runtime::TaskCancelled>([&] { s->finish_stream(); }, "cancelled drain published audio");
+        }
+        require(!published && !t.live && !s->conversation().duplex_active(), "cancelled synthesis leaked output or stages");
+    }
+}
+
+void delivery_deadline() {
+    struct Slow final : Tiny {
+        amph::Turns::Clock::time_point & time;
+        Slow(Trace & t, amph::Turns::Clock::time_point & time) : Tiny(t), time(time) {}
+        amph::Turns::Clock::time_point now() const override { return time; }
+        amph::FusionResult step(const amph::PerceptionFrame & frame, int32_t previous) override {
+            if (clock == 4) time += std::chrono::seconds(45);
+            return Tiny::step(frame, previous);
+        }
+    };
+    for (int seconds : {29, 30}) {
+        Trace t;
+        t.tool = true;
+        amph::Turns::Clock::time_point time{};
+        auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Slow>(t, time); });
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {0, 0, 0, 0, 0, 0, 0}));
+        require(call.output_artifacts.size() == 1 && t.states.size() == 8, "call expired before delivery");
+        const auto id = call.output_artifacts.front().meta.at("call_id");
+        time += std::chrono::seconds(20);
+        s->process_audio_chunk(blocks(7, {0, 0}));
+        time += std::chrono::seconds(seconds - 20);
+        if (seconds == 30) {
+            rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "ok"}); },
+                                                 "another push renewed the deadline");
+        } else {
+            s->accept_tool_result({id, "ok"});
+            s->process_audio_chunk(blocks(9, {0, 0, 0, 0}));
+            require(t.previous.back() == Tokens::tool_response_end, "valid response lost after slow push");
+        }
+        s->finish_stream();
+    }
+}
+
+void tool_timeout_playback() {
+    struct Timed final : Tiny {
+        amph::Turns::Clock::time_point & time;
+        Timed(Trace & trace, amph::Turns::Clock::time_point & clock) : Tiny(trace), time(clock) {}
+        amph::Turns::Clock::time_point now() const override { return time; }
+    };
+    for (bool interrupt : {false, true}) {
+        Trace t;
+        t.tool = t.speech_before_tool = true;
+        amph::Turns::Clock::time_point time{};
+        auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Timed>(t, time); });
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        const auto id = call.output_artifacts.at(0).meta.at("call_id");
+        const auto key = s->current_turn();
+        time += std::chrono::seconds(30);
+        rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "ok"}); },
+                                             "expired tool result accepted");
+        require(s->played_frames({key, 1}, 1) == amph::ControlStatus::Accepted &&
+                s->pending_playback().at(0).played == 1 && t.states.size() == 6,
+                "timeout lost playback acknowledgement before next PCM");
+        if (interrupt) {
+            require(s->interrupt_output({key, 2}, 1) == amph::ControlStatus::Accepted,
+                    "timeout left interruption targeting a closed turn");
+        } else {
+            auto cut = s->process_audio_chunk(blocks(5, {-.5f, 0}));
+            require(cut.output_artifacts.at(0).id == "studio.duplex.v1.yield",
+                    "timeout suppressed queued playback yield");
+        }
+        auto result = s->finish_stream();
+        require(result.audio_output && result.audio_output->samples == std::vector<float>{.25f},
+                "timeout cut did not retain the acknowledged prefix");
+    }
+}
+
 void tool_wait_yield() {
     Trace t;
     t.tool = t.speech_before_tool = true;
@@ -795,6 +1787,7 @@ void tool_wait_yield() {
     require(call.audio_output && call.audio_output->samples == std::vector<float>{.25f, .25f, .125f} &&
             call.output_artifacts.size() == 1 && call.output_artifacts.front().meta.at("name") == "ping",
             "missing speech tail before tool hold");
+    require(t.cancels == 1, "completed speech retained caches while waiting for a tool");
     const auto id = call.output_artifacts.front().meta.at("call_id");
     require(s->played_frames({s->current_turn(), 1}, 1) == amph::ControlStatus::Accepted,
             "tool wait refused played prefix");
@@ -907,10 +1900,20 @@ void terminal_artifacts() {
             require(delta.output_artifacts.empty() && events.empty(), "terminal control published too early");
             auto result = s->finish_stream();
             const auto & artifacts = with_sink ? events : result.output_artifacts;
-            require(artifacts.size() == 1 && (!with_sink || result.output_artifacts.empty()) &&
-                    artifacts.front().id == (tool ? "studio.duplex.v1.tool_call" : "studio.duplex.v1.yield"),
-                    "terminal control missing or duplicated");
-            if (tool) require(artifacts.front().meta.at("name") == "ping", "terminal tool payload lost");
+            if (tool) {
+                require(events.empty() && result.output_artifacts.empty(), "terminal frame exposed a closed tool");
+                t.speech_before_tool = true;
+                s->start_stream({});
+                s->grant_tools({{"ping", {}}});
+                delta = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0}));
+                result = s->finish_stream();
+                require(delta.output_artifacts.empty() && events.empty() && result.output_artifacts.empty() &&
+                        result.audio_output && result.audio_output->samples == std::vector<float>{.25f, .25f, .125f},
+                        "vocoder drain exposed a closed tool or lost speech");
+            } else {
+                require(artifacts.size() == 1 && (!with_sink || result.output_artifacts.empty()) &&
+                        artifacts.front().id == "studio.duplex.v1.yield", "terminal yield missing or duplicated");
+            }
         }
     }
 }
@@ -919,19 +1922,20 @@ void feedback_eof() {
     Trace t;
     t.tool = true;
     auto s = session(t);
-    for (int frames = 0; frames <= 4; ++frames) {
+    for (int frames = 0; frames <= 5; ++frames) {
         s->start_stream({});
         s->grant_tools({{"ping", {}}});
         auto call = s->process_audio_chunk(blocks(0, {0, 0, 0}));
         s->accept_tool_result({call.output_artifacts.at(0).meta.at("call_id"), "ok"});
-        auto chunk = blocks(3, {0, 0, 0, 0});
+        auto chunk = blocks(3, {0, 0, 0, 0, 0});
         chunk.samples.resize(frames * hop);
         s->process_audio_chunk(chunk);
-        if (frames < 4)
+        if (frames < 5)
             rejects<runtime::InvalidRequestError>([&] { s->finish_stream(); }, "EOF silently lost accepted feedback");
         else
             s->finish_stream();
-        const std::vector<int32_t> expected{Tokens::im_start, Tokens::tool_response, 11, Tokens::tool_response_end};
+        const std::vector<int32_t> expected{Tokens::tool_call_end, Tokens::im_start, Tokens::tool_response,
+                                            11, Tokens::tool_response_end};
         require(!t.live && !s->conversation().duplex_active() && t.previous.size() == 4 + frames &&
                 std::equal(expected.begin(), expected.begin() + frames, t.previous.begin() + 4),
                 "feedback EOF fabricated frames, lost buffered PCM or leaked stages");
@@ -991,8 +1995,28 @@ int main() {
     try {
         profile();
         std::cout << "passed: profile\n";
+        talker_inventory();
+        zero_cut_format();
+        io_failure_cleanup();
+        std::cout << "passed: talker_inventory, zero_cut_format, io_failure_cleanup\n";
+        lazy_installation();
+        std::cout << "passed: lazy_installation\n";
+        streaming_input();
+        std::cout << "passed: streaming_input\n";
+        utf8_tail();
+        std::cout << "passed: utf8_tail\n";
         verify_each_start();
         std::cout << "passed: verify_each_start\n";
+        exclusive_execution();
+        std::cout << "passed: exclusive_execution\n";
+        fp8_admission();
+        std::cout << "passed: fp8_admission\n";
+        startup_cancellation();
+        std::cout << "passed: startup_cancellation\n";
+        final_prime_cancellation();
+        std::cout << "passed: final_prime_cancellation\n";
+        tool_protocol_limits();
+        std::cout << "passed: tool_protocol_limits\n";
         fusion_protocol();
         std::cout << "passed: fusion_protocol\n";
         encoder_prime();
@@ -1001,8 +2025,16 @@ int main() {
         std::cout << "passed: clocks\n";
         empty_chunk_cancel();
         std::cout << "passed: empty_chunk_cancel\n";
+        disconnect_cleanup();
+        std::cout << "passed: disconnect_cleanup\n";
+        control_limits();
+        std::cout << "passed: control_limits\n";
         playback();
         std::cout << "passed: playback\n";
+        conversation_playback();
+        std::cout << "passed: conversation_playback\n";
+        tool_submission_rollback();
+        std::cout << "passed: tool_submission_rollback\n";
         delayed_playback();
         std::cout << "passed: delayed_playback\n";
         queued_playback();
@@ -1011,6 +2043,16 @@ int main() {
         std::cout << "passed: acknowledged_yield\n";
         terminal_yield();
         std::cout << "passed: terminal_yield\n";
+        cancelled_resume();
+        std::cout << "passed: cancelled_resume\n";
+        tool_timeout_playback();
+        std::cout << "passed: tool_timeout_playback\n";
+        delivery_deadline();
+        std::cout << "passed: delivery_deadline\n";
+        cancelled_synthesis();
+        std::cout << "passed: cancelled_synthesis\n";
+        playback_rollback();
+        std::cout << "passed: playback_rollback\n";
         tool_wait_yield();
         std::cout << "passed: tool_wait_yield\n";
         tool_playback_boundaries();

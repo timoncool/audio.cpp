@@ -7,11 +7,12 @@
   "status": "experimental",
   "tasks": ["s2s"],
   "modes": ["streaming"],
-  "languages": [],
+  "languages": ["und"],
   "runtime": {"tags": ["cuda", "stream"]},
-  "capabilities": {"s2s": []},
+  "capabilities": {},
   "options": {"load": [], "session": [], "request": []},
   "packages": [],
   "dependencies": [],
+  "ui": {"tags": ["Stream"], "docs": ["README.md"]},
   "sources": []
 }

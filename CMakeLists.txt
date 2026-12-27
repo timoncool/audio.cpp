@@ -2205,6 +2205,11 @@ audiocpp_add_model(amphionlive_9b_fp8
     LOADERS engine::community_models::amphionlive::make_amphionlive_loader
     DEPENDS nemotron_asr dots_tts
 )
+set(AUDIOCPP_AMPHIONLIVE_OWNER_SOURCE "" CACHE FILEPATH "Local installation owner implementing installed_amphionlive_package()")
+if (AUDIOCPP_AMPHIONLIVE_OWNER_SOURCE)
+    target_sources(engine_model_amphionlive_9b_fp8 PRIVATE "${AUDIOCPP_AMPHIONLIVE_OWNER_SOURCE}")
+    target_compile_definitions(engine_model_amphionlive_9b_fp8 PRIVATE AUDIOCPP_AMPHIONLIVE_OWNER=1)
+endif()
 if (ENGINE_ENABLE_CUDA)
     set_target_properties(engine_model_amphionlive_9b_fp8 PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     target_compile_definitions(engine_model_amphionlive_9b_fp8 PRIVATE ENGINE_HAS_CUDA_ISTFT=1)
