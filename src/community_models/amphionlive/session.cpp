@@ -10,8 +10,41 @@
 #include <deque>
 #include <mutex>
 #include <utility>
+#ifdef _WIN32
+#include <cstdio>
+#include <share.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace engine::community_models::amphionlive {
+#ifdef __linux__
+void detail::snapshot_member(const std::filesystem::path & source, const std::filesystem::path & target) {
+    namespace fs = std::filesystem;
+    if (fs::canonical(source) != source || !fs::is_regular_file(source))
+        throw std::runtime_error("AmphionLive: invalid snapshot member");
+    fs::create_directories(target.parent_path());
+    struct File {
+        int fd;
+        ~File() { if (fd >= 0) ::close(fd); }
+    };
+    File input{::open(source.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)};
+    struct stat info{};
+    if (input.fd < 0 || ::fstat(input.fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1)
+        throw std::runtime_error("AmphionLive: invalid or aliased snapshot source");
+    File output{::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400)};
+    if (output.fd < 0 || ::ioctl(output.fd, FICLONE, input.fd) != 0)
+        throw std::system_error(errno, std::generic_category(), "AmphionLive: cannot snapshot pinned member");
+}
+#endif
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -82,6 +115,7 @@ std::string local_session_id(int64_t epoch) {
 }
 
 class Stream {
+    std::shared_ptr<const Bundle> bundle_;
     std::unique_ptr<detail::Stages> stages_;
     runtime::TaskRequest request_;
     Turns turns_;
@@ -109,6 +143,7 @@ class Stream {
     std::string envelope_;
     bool envelope_complete_ = false;
     bool waiting_ = false;
+    bool result_pending_ = false;
     bool eof_ = false;
     int64_t next_patch_ = 0;
     int64_t patches_ = 0;
@@ -119,6 +154,7 @@ class Stream {
     int64_t played_ = 0;
 
     std::string next_id() const { return "r" + std::to_string(reply_ + 1); }
+    std::string call_id() const { return "call-" + std::to_string(key.epoch) + "-" + key.reply_id; }
 
     void retire_audio() {
         if (played_ < published_) playback_.push_back({key, base, published_, played_});
@@ -140,7 +176,10 @@ class Stream {
     }
 
     void collect(StreamEvent & out, bool yielded = false) {
-        for (auto & event : turns_.take_events()) {
+        auto events = turns_.take_events();
+        if (yielded && key.reply_id.empty())
+            events.push_back({playback_.empty() ? key : playback_.front().key, 0, Yield{false}});
+        for (auto & event : events) {
             // Turns closes a pending call with ToolRejected instead of Yield.
             if (yielded && std::holds_alternative<ToolRejected>(event.payload)) event.payload = Yield{false};
             if (std::holds_alternative<ReplyDone>(event.payload) && event.source.reply_id == key.reply_id) {
@@ -166,6 +205,7 @@ class Stream {
         envelope_complete_ = false;
         delayed_.reset();
         feedback_.clear();
+        result_pending_ = false;
         predictions_.clear();
         awaiting_playback_ = false;
         previous_ = FusionTokens::pad;
@@ -173,7 +213,7 @@ class Stream {
     }
 
     void publish_call() {
-        if (!turns_.begin_call("call-" + std::to_string(key.epoch) + "-" + key.reply_id))
+        if (!turns_.begin_call(call_id()))
             throw std::runtime_error("AmphionLive: tool call limit or invalid id");
         turns_.call_fragment(envelope_);
         turns_.end_call(policy, Turns::Clock::now());
@@ -271,6 +311,7 @@ class Stream {
         auto input = turns_.before_frame(Turns::Clock::now());
         collect(out);
         if (input.result) {
+            result_pending_ = false;
             waiting_ = false;
             awaiting_playback_ = played_ < published_;
             tail_frame_ = frames_;
@@ -288,20 +329,39 @@ class Stream {
             feedback_.pop_front();
         }
         // A terminal partial frame or a full context cannot accept a marker.
+        const bool consumed = consume_next_;
+        const bool reopening = consumed && previous_ == FusionTokens::im_start;
         if (consume_next_) {
             stages_->consumed();
             consume_next_ = false;
         }
-        auto result = stages_->step(frame, previous_);
+        const auto input_token = reopening ? FusionTokens::pad : previous_;
+        auto result = stages_->step(frame, input_token);
         if (result.frame != frames_ || result.user_frame != frames_ - 1)
             throw std::runtime_error("AmphionLive: invalid fusion clock");
         ++frames_;
+        if (reopening) {
+            // The consumed embedding owns this slot. Feed im_start on the
+            // following frame, without synthesizing the marker's prediction.
+            ++next_patch_;
+            return;
+        }
         previous_ = FusionTokens::pad;
-        if (frames_ == 1 || muted_) return;
-        if ((speaking_ || awaiting_playback_ || input.hold || injecting || !envelope_.empty() || !playback_.empty()) &&
+        if (muted_) return;
+        if (frames_ == 1) {
+            // The lag slot can open the first real slot, but is not user speech.
+            if (result.logits.empty()) throw std::runtime_error("AmphionLive: empty prediction");
+            if (std::max_element(result.logits.begin(), result.logits.end()) - result.logits.begin() ==
+                FusionTokens::im_start)
+                previous_ = FusionTokens::im_start;
+            return;
+        }
+        if ((speaking_ || awaiting_playback_ || input.hold || injecting || !envelope_.empty() ||
+             !playback_.empty() || !predictions_.empty()) &&
             result.yield_probability >= .5f) {
             cancel_reply();
             if (!key.reply_id.empty()) turns_.yield(false);
+            collect(out, true);
             if (!playback_.empty()) {
                 base = playback_.front().base;
                 played_ = playback_.front().played;
@@ -310,7 +370,6 @@ class Stream {
             published_ = played_;
             cut = base + played_;
             out.audio_output.reset();
-            collect(out, true);
             return;
         }
         if (input.hold || !feedback_.empty()) return;
@@ -318,12 +377,14 @@ class Stream {
         if (result.logits.empty()) throw std::runtime_error("AmphionLive: empty prediction");
         previous_ = static_cast<int32_t>(std::max_element(result.logits.begin(), result.logits.end()) -
                                          result.logits.begin());
-        if (!envelope_complete_) {
-            if (previous_ != FusionTokens::pad || !predictions_.empty() ||
-                (!ending_ && !awaiting_playback_) || !envelope_.empty())
-                predictions_.push_back(previous_);
-            deliver_predictions();
-        }
+        // Both consumed and im_end occupy open slots but close the next embedding.
+        // A closed slot can predict im_start, not an unconditioned text delta.
+        if ((consumed || result.closed || input_token == FusionTokens::im_end) && previous_ < FusionTokens::pad)
+            previous_ = FusionTokens::pad;
+        if (previous_ != FusionTokens::pad || !predictions_.empty() ||
+            (!ending_ && !awaiting_playback_) || !envelope_.empty())
+            predictions_.push_back(previous_);
+        deliver_predictions();
         if (speaking_ && frames_ >= next_patch_) {
             next_patch_ += 2;
             pull(out);
@@ -339,10 +400,10 @@ public:
     std::optional<int64_t> cut;
     ToolPolicy policy;
 
-    Stream(const Bundle & bundle, std::unique_ptr<detail::Stages> stages, const runtime::TaskRequest & request,
+    Stream(std::shared_ptr<const Bundle> bundle, std::unique_ptr<detail::Stages> stages, const runtime::TaskRequest & request,
            int64_t epoch)
-        : stages_(std::move(stages)), request_(request),
-          turns_(bundle, local_session_id(epoch), epoch, 30s), key{local_session_id(epoch), epoch, {}} {}
+        : bundle_(std::move(bundle)), stages_(std::move(stages)), request_(request),
+          turns_(*bundle_, local_session_id(epoch), epoch, 30s), key{local_session_id(epoch), epoch, {}} {}
 
     StreamEvent start() {
         stages_->reset();
@@ -360,6 +421,13 @@ public:
     }
 
     void check_cancelled() const { runtime::throw_if_cancelled(request_); }
+
+    void retract_cancelled(std::vector<runtime::VoiceArtifact> & artifacts) const {
+        artifacts.erase(std::remove_if(artifacts.begin(), artifacts.end(), [&](const auto & artifact) {
+            return artifact.id == "studio.duplex.v1.tool_call" &&
+                   (!waiting_ || artifact.meta.at("call_id") != call_id());
+        }), artifacts.end());
+    }
 
     StreamEvent advance(std::vector<float> samples) {
         check_cancelled();
@@ -379,6 +447,11 @@ public:
         if (!eof_) {
             eof_ = true;
             for (auto & frame : stages_->finish()) listen(std::move(frame), out);
+            // Feedback requires real hearing slots; EOF is not silent PCM.
+            if (result_pending_ || !feedback_.empty())
+                throw InvalidRequestError("AmphionLive: input ended before tool feedback reached fusion");
+            retract_cancelled(out.output_artifacts);
+            retract_cancelled(terminal_artifacts);
             if (awaiting_playback_) {
                 awaiting_playback_ = false;
                 turns_.eos();
@@ -467,12 +540,14 @@ public:
         ++seq;
         muted_ = false;
         begin(suspended);
+        previous_ = FusionTokens::im_start;
         return ControlStatus::Accepted;
     }
 
     void result(const chat::DuplexToolResult & value) {
         if (!waiting_ || turns_.tool_result({key, turn_seq_ + 1}, value, Turns::Clock::now()) != ControlStatus::Accepted)
             throw InvalidRequestError("AmphionLive: stale or invalid tool result");
+        result_pending_ = true;
         ++turn_seq_;
         ++seq;
     }
@@ -482,8 +557,8 @@ class Binding final : public chat::TaskSession {
 public:
     std::weak_ptr<Stream> active;
 
-    Binding(std::shared_ptr<const Bundle> bundle, detail::OpenStages open) {
-        bind_chat(ModelEntry::family, [this, bundle, open](const runtime::TaskRequest & request, chat::HistoryMode mode) {
+    Binding(detail::OpenBundle verify, detail::BindStages open) {
+        bind_chat(ModelEntry::family, [this, verify, open](const runtime::TaskRequest & request, chat::HistoryMode mode) {
             if (mode != chat::HistoryMode::Request || request.audio_input || request.text_input || request.voice ||
                 !request.input_artifacts.empty() || !request.options.empty() || !request.option_arrays.empty())
                 throw InvalidRequestError("AmphionLive: streaming PCM only, no request options");
@@ -491,8 +566,10 @@ public:
             chat::UserTurn turn;
             turn.output_sample_rate = LocalProfile::output_rate;
             turn.max_audio_seconds = double(max_samples) / LocalProfile::input_rate;
-            turn.duplex = [this, bundle, open, request] {
-                auto stream = std::make_shared<Stream>(*bundle, open(), request, ++generation);
+            turn.duplex = [this, verify, open, request] {
+                auto bundle = verify();
+                runtime::throw_if_cancelled(request);
+                auto stream = std::make_shared<Stream>(bundle, open(bundle), request, ++generation);
                 active = stream;
                 chat::DuplexPcmSource source;
                 source.input_rate = LocalProfile::input_rate;
@@ -531,8 +608,8 @@ class LiveSession final : public Session {
     }
 
 public:
-    LiveSession(std::shared_ptr<const Bundle> bundle, detail::OpenStages open)
-        : binding_(std::move(bundle), std::move(open)) {}
+    LiveSession(detail::OpenBundle verify, detail::BindStages open)
+        : binding_(std::move(verify), std::move(open)) {}
     std::string family() const override { return binding_.family(); }
     runtime::VoiceTaskKind task_kind() const override { return binding_.task_kind(); }
     runtime::RunMode run_mode() const override { return binding_.run_mode(); }
@@ -595,6 +672,7 @@ public:
                 for (auto & artifact : delta.output_artifacts)
                     event.output_artifacts.push_back(std::move(artifact));
             }
+            stream->retract_cancelled(event.output_artifacts);
             return event;
         } catch (...) {
             reset();
@@ -657,6 +735,63 @@ public:
 struct Installation {
     ModelEntry installed;
     TrustedPackage trust;
+
+    std::shared_ptr<const Bundle> open() const {
+#ifdef _WIN32
+        // Readers reopen paths during upload. Hold deny-write/delete handles
+        // from before hashing through the last reader of this bundle.
+        struct Lease {
+            std::vector<std::unique_ptr<std::FILE, decltype(&std::fclose)>> files;
+            std::shared_ptr<const Bundle> bundle;
+            void protect(const std::filesystem::path & path) {
+                if (std::filesystem::canonical(path) != path || !std::filesystem::is_regular_file(path))
+                    throw std::runtime_error("AmphionLive: invalid installation member");
+                std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+                    _wfsopen(path.c_str(), L"rb", _SH_DENYWR), &std::fclose);
+                if (!file) throw std::runtime_error("AmphionLive: cannot protect installation member");
+                files.push_back(std::move(file));
+            }
+        };
+        auto lease = std::make_shared<Lease>();
+        lease->protect(installed.path);
+        for (const auto & pin : trust.files)
+            lease->protect(installed.path.parent_path() / std::filesystem::u8path(pin.path));
+        lease->bundle = load_bundle(installed.path, trust);
+        return std::shared_ptr<const Bundle>(lease, lease->bundle.get());
+#elif defined(__linux__)
+        // A POSIX read handle does not prevent writes or replacement. Hash
+        // and open only private copy-on-write extents, never the live paths.
+        namespace fs = std::filesystem;
+        struct Snapshot {
+            std::string root;
+            std::shared_ptr<const Bundle> bundle;
+
+            Snapshot() : root((fs::canonical(fs::temp_directory_path()) / "amphion-XXXXXX").string()) {
+                if (!::mkdtemp(root.data()))
+                    throw std::system_error(errno, std::generic_category(), "AmphionLive: private snapshot");
+            }
+            ~Snapshot() {
+                std::error_code error;
+                fs::remove_all(root, error);
+                if (error) std::fprintf(stderr, "AmphionLive: snapshot cleanup failed (%d)\n", error.value());
+            }
+        };
+        auto snapshot = std::make_shared<Snapshot>();
+        const auto base = installed.path.parent_path();
+        const auto descriptor = fs::path(snapshot->root) / installed.path.filename();
+        detail::snapshot_member(installed.path, descriptor);
+        // Validate the complete inventory and relative paths before creating members.
+        detail::read_manifest(descriptor, trust);
+        for (const auto & pin : trust.files) {
+            const auto relative = fs::u8path(pin.path);
+            detail::snapshot_member(base / relative, descriptor.parent_path() / relative);
+        }
+        snapshot->bundle = load_bundle(descriptor, trust);
+        return std::shared_ptr<const Bundle>(snapshot, snapshot->bundle.get());
+#else
+        throw std::runtime_error("AmphionLive: protected package access unavailable on this platform");
+#endif
+    }
 };
 std::mutex owner_mutex;
 std::shared_ptr<const Installation> owner;
@@ -716,7 +851,11 @@ void detail::validate_profile(const runtime::TaskSpec & task, const runtime::Ses
 }
 
 std::unique_ptr<Session> detail::bind_session(std::shared_ptr<const Bundle> bundle, OpenStages open) {
-    return std::make_unique<LiveSession>(std::move(bundle), std::move(open));
+    return bind_session([bundle] { return bundle; }, [open](std::shared_ptr<const Bundle>) { return open(); });
+}
+
+std::unique_ptr<Session> detail::bind_session(OpenBundle verify, BindStages open) {
+    return std::make_unique<LiveSession>(std::move(verify), std::move(open));
 }
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_amphionlive_loader() {
@@ -736,9 +875,9 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_amphionlive_loader() {
     config.create_session = [](const runtime::TaskSpec & task, const runtime::SessionOptions & options,
                                std::shared_ptr<const Assets> assets, auto) {
         detail::validate_profile(task, options);
-        auto bundle = load_bundle(assets->resources.descriptor, assets->installation->trust);
-        return detail::bind_session(bundle, [bundle, backend = options.backend] {
-            return std::make_unique<CudaStages>(bundle, backend);
+        return detail::bind_session([owner = assets->installation] { return owner->open(); },
+                                    [backend = options.backend](std::shared_ptr<const Bundle> bundle) {
+            return std::make_unique<CudaStages>(std::move(bundle), backend);
         });
     };
     return std::make_shared<Loader>(runtime::make_spec_backed_voice_loader(std::move(config)));

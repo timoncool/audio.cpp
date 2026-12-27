@@ -22,6 +22,10 @@ public:
 
 namespace detail {
 
+#ifdef __linux__
+void snapshot_member(const std::filesystem::path & source, const std::filesystem::path & target);
+#endif
+
 struct Stages {
     virtual ~Stages() = default;
     virtual void reset() = 0;
@@ -40,6 +44,9 @@ struct Stages {
 
 using OpenStages = std::function<std::unique_ptr<Stages>()>;
 std::unique_ptr<Session> bind_session(std::shared_ptr<const Bundle> bundle, OpenStages open);
+using OpenBundle = std::function<std::shared_ptr<const Bundle>()>;
+using BindStages = std::function<std::unique_ptr<Stages>(std::shared_ptr<const Bundle>)>;
+std::unique_ptr<Session> bind_session(OpenBundle verify, BindStages open);
 void validate_profile(const runtime::TaskSpec & task, const runtime::SessionOptions & options);
 
 }  // namespace detail
