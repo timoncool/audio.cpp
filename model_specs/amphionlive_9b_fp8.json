@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "family": "amphionlive_9b_fp8",
+  "display_name": "AmphionLive 9B FP8",
+  "description": "Local CUDA speech session. amphionlive.bundle.json v1 pins thinker_root, perception_root, talker_root, frontend_contract and voice_ref. Mono s16le 16000 Hz input, 48000 Hz output, 10 ODE steps. studio.duplex.v1 is negotiated separately.",
+  "category": "tts",
+  "status": "experimental",
+  "tasks": ["s2s"],
+  "modes": ["streaming"],
+  "languages": [],
+  "runtime": {"tags": ["cuda", "stream"]},
+  "capabilities": {"s2s": []},
+  "options": {"load": [], "session": [], "request": []},
+  "packages": [],
+  "dependencies": [],
+  "sources": []
+}

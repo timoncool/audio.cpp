@@ -2198,6 +2198,19 @@ audiocpp_add_model(haru
         engine_vibevoice_codec_runtime
 )
 
+include(cmake/amphionlive.cmake)
+audiocpp_add_model(amphionlive_9b_fp8
+    SOURCES ${AUDIOCPP_AMPHIONLIVE_SOURCES}
+    INCLUDES engine/community_models/amphionlive/session.h
+    LOADERS engine::community_models::amphionlive::make_amphionlive_loader
+    DEPENDS nemotron_asr dots_tts
+)
+if (ENGINE_ENABLE_CUDA)
+    set_target_properties(engine_model_amphionlive_9b_fp8 PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    target_compile_definitions(engine_model_amphionlive_9b_fp8 PRIVATE ENGINE_HAS_CUDA_ISTFT=1)
+    target_link_libraries(engine_model_amphionlive_9b_fp8 PRIVATE CUDA::cudart)
+endif()
+
 audiocpp_add_model(vibevoice_asr
     SOURCES
         src/models/vibevoice_asr/assets.cpp

@@ -1,0 +1,630 @@
+#include "engine/community_models/amphionlive/session.h"
+#include "engine/community_models/amphionlive/vocoder.h"
+#include "engine/framework/core/execution_context.h"
+#include "engine/framework/runtime/spec_backed_model.h"
+#include "engine/framework/tokenizers/llama_bpe.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <deque>
+#include <mutex>
+#include <utility>
+
+namespace engine::community_models::amphionlive {
+namespace {
+
+using namespace std::chrono_literals;
+using runtime::InvalidRequestError;
+using runtime::StreamEvent;
+constexpr int64_t hop = PerceptionFrame::samples;
+constexpr int64_t prime_samples = 76 * hop;
+constexpr int64_t capacity = 4096;
+constexpr int64_t max_samples = (capacity - 1) * hop;
+
+class CudaStages final : public detail::Stages {
+    core::ExecutionContext execution_;
+    Perception perception_;
+    Backbone backbone_;
+    Fusion fusion_;
+    std::unique_ptr<FusionStream> stream_;
+    tokenizers::LlamaBpeTokenizer tokenizer_;
+    Vocoder speech_;
+
+    static core::ExecutionContext checked(core::BackendConfig backend) {
+        core::ExecutionContext context(backend);
+        if (context.backend_type() != core::BackendType::Cuda ||
+            core::backend_type(context.backend()) != core::BackendType::Cuda)
+            throw std::runtime_error("AmphionLive: backend did not initialize as CUDA");
+        return context;
+    }
+
+public:
+    CudaStages(std::shared_ptr<const Bundle> bundle, core::BackendConfig backend)
+        : execution_(checked(backend)), perception_(bundle, execution_), backbone_(*bundle, execution_, capacity),
+          fusion_(*bundle, backbone_),
+          tokenizer_(tokenizers::LlamaBpeTokenizerSpec{
+              {}, {}, bundle->manifest.descriptor.parent_path() / std::filesystem::u8path(bundle->manifest.thinker.root) / "tokenizer_config.json",
+              bundle->manifest.descriptor.parent_path() / std::filesystem::u8path(bundle->manifest.thinker.root) / "tokenizer.json",
+              tokenizers::LlamaBpePreTokenizer::Qwen35}) {
+        speech_.open(bundle, backend);
+    }
+
+    void reset() override {
+        perception_.reset();
+        stream_ = fusion_.create_stream(capacity);
+    }
+    std::vector<PerceptionFrame> push(const runtime::AudioChunk & chunk) override { return perception_.push(chunk); }
+    std::vector<PerceptionFrame> finish() override { return perception_.finish(); }
+    FusionResult step(const PerceptionFrame & frame, int32_t previous) override {
+        return stream_->step(frame, previous);
+    }
+    void consumed() override { stream_->mark_consumed(); }
+    std::string decode(int32_t token) override { return tokenizer_.decode({token}); }
+    std::vector<int32_t> encode(const std::string & result) override { return tokenizer_.encode(result, false); }
+    void begin_reply(uint64_t seed) override { speech_.begin_reply(seed); }
+    void text(std::string_view bytes, bool end) override { speech_.push_text(bytes, end); }
+    runtime::AudioBuffer pull() override {
+        auto audio = speech_.next_audio();
+        if (audio.sample_rate != LocalProfile::output_rate)
+            throw std::runtime_error("AmphionLive: wrong vocoder sample rate");
+        return {LocalProfile::output_rate, 1, std::move(audio.samples)};
+    }
+    bool finished() const override { return speech_.finished(); }
+    void cancel() override { speech_.cancel(); }
+};
+
+std::atomic<int64_t> generation{0};
+
+std::string local_session_id(int64_t epoch) {
+    auto id = std::to_string(epoch);
+    return std::string(64 - id.size(), '0') + id;
+}
+
+class Stream {
+    std::unique_ptr<detail::Stages> stages_;
+    runtime::TaskRequest request_;
+    Turns turns_;
+    int64_t received_ = 0;
+    int64_t frames_ = 0;
+    int64_t reply_ = 0;
+    int32_t previous_ = FusionTokens::pad;
+    bool speaking_ = false;
+    bool ending_ = false;
+    bool muted_ = false;
+    bool consumed_ = false;
+    std::string envelope_;
+    bool envelope_complete_ = false;
+    bool waiting_ = false;
+    bool eof_ = false;
+    int64_t next_patch_ = 0;
+    int64_t patches_ = 0;
+    std::deque<int32_t> feedback_;
+    std::optional<std::string> delayed_;
+    int64_t published_ = 0;
+    int64_t played_ = 0;
+
+    std::string next_id() const { return "r" + std::to_string(reply_ + 1); }
+
+    void begin(bool resumed = false, bool speech = true) {
+        key.reply_id = next_id();
+        if (!resumed) turns_.start_reply(key.reply_id);
+        ++reply_;
+        base += published_;
+        published_ = played_ = 0;
+        if (speech) {
+            stages_->begin_reply(reply_);
+            speaking_ = true;
+            next_patch_ = frames_ + Bundle::speech_delay_frames;
+        }
+    }
+
+    void collect(StreamEvent & out) {
+        for (const auto & event : turns_.take_events()) {
+            if (std::holds_alternative<ReplyDone>(event.payload)) {
+                waiting_ = false;
+                key.reply_id.clear();
+            }
+            auto delta = event.stream_event();
+            if (!delta) continue;
+            if (!out.partial_text) out.partial_text.emplace();
+            if (delta->partial_text) out.partial_text->text += delta->partial_text->text;
+            for (auto & artifact : delta->output_artifacts)
+                out.output_artifacts.push_back(std::move(artifact));
+        }
+    }
+
+    void cancel_reply() {
+        if (speaking_) stages_->cancel();
+        speaking_ = ending_ = waiting_ = false;
+        envelope_.clear();
+        envelope_complete_ = false;
+        delayed_.reset();
+        feedback_.clear();
+        previous_ = FusionTokens::pad;
+        if (!consumed_) stages_->consumed();
+        consumed_ = true;
+    }
+
+    void publish_call() {
+        if (!turns_.begin_call("call-" + std::to_string(key.epoch) + "-" + key.reply_id))
+            throw std::runtime_error("AmphionLive: tool call limit or invalid id");
+        turns_.call_fragment(envelope_);
+        turns_.end_call(policy, Turns::Clock::now());
+        envelope_.clear();
+        envelope_complete_ = false;
+        waiting_ = true;
+    }
+
+    void pull(StreamEvent & out) {
+        runtime::throw_if_cancelled(request_);
+        if (++patches_ > capacity) throw std::runtime_error("AmphionLive: speech budget exhausted");
+        auto audio = stages_->pull();
+        if (ending_ && audio.samples.empty() && !stages_->finished())
+            throw std::runtime_error("AmphionLive: stalled vocoder after text end");
+        if (!audio.samples.empty()) {
+            if (audio.sample_rate != LocalProfile::output_rate || audio.channels != 1 ||
+                audio.samples.size() > detail::patch_samples)
+                throw std::runtime_error("AmphionLive: invalid speech patch");
+            turns_.published_frames(static_cast<int64_t>(audio.samples.size()));
+            published_ += static_cast<int64_t>(audio.samples.size());
+            if (out.audio_output) runtime::append_audio_buffer(*out.audio_output, audio);
+            else out.audio_output = std::move(audio);
+        }
+        if (stages_->finished()) {
+            speaking_ = ending_ = false;
+            if (envelope_.empty()) turns_.eos();
+            else if (envelope_complete_) publish_call();
+        }
+    }
+
+    void end_text() {
+        if (delayed_) {
+            stages_->text(*delayed_, false);
+            delayed_.reset();
+        }
+        stages_->text({}, true);
+        ending_ = true;
+    }
+
+    void token(int32_t id) {
+        if (envelope_complete_) return;
+        if (ending_ && envelope_.empty() && id != FusionTokens::tool_call) return;
+        previous_ = id;
+        if (!envelope_.empty()) {
+            if (id == FusionTokens::im_end || id == FusionTokens::pad) {
+                envelope_.clear();
+                if (!speaking_) turns_.eos();
+                return;
+            }
+            envelope_ += stages_->decode(id);
+            if (envelope_.size() > 8192) throw std::runtime_error("AmphionLive: oversized tool envelope");
+            if (id == FusionTokens::tool_call_end) {
+                envelope_complete_ = true;
+                if (!speaking_) publish_call();
+            }
+        } else if (id == FusionTokens::tool_call) {
+            // Turns::begin_call closes audio. Keep service bytes separate until
+            // the VAE has actually published its final lookahead samples.
+            if (!speaking_) begin(false, false);
+            else if (!ending_) end_text();
+            envelope_ = "<tool_call>";
+        } else if (id == FusionTokens::im_start) {
+            if (!speaking_) begin();
+        } else if (id == FusionTokens::im_end || id == FusionTokens::pad) {
+            if (speaking_ && !ending_) end_text();
+        } else if (id < FusionTokens::pad) {
+            if (!speaking_) begin();
+            delayed_ = stages_->decode(id);
+            turns_.text_delta(*delayed_);
+        }
+    }
+
+    void listen(PerceptionFrame frame, StreamEvent & out) {
+        runtime::throw_if_cancelled(request_);
+        frame.start_sample -= prime_samples;
+        if (frame.start_sample != frames_ * hop || frame.valid_samples <= 0 || frame.valid_samples > hop)
+            throw std::runtime_error("AmphionLive: invalid encoder clock");
+        auto input = turns_.before_frame(Turns::Clock::now());
+        collect(out);
+        if (input.result) {
+            waiting_ = false;
+            turns_.eos();
+            collect(out);
+            auto ids = stages_->encode(input.result->result);
+            if (ids.size() + 3 > static_cast<size_t>(capacity - frames_))
+                throw std::runtime_error("AmphionLive: tool response exceeds context");
+            feedback_.push_back(FusionTokens::im_start);
+            feedback_.push_back(FusionTokens::tool_response);
+            feedback_.insert(feedback_.end(), ids.begin(), ids.end());
+            feedback_.push_back(FusionTokens::tool_response_end);
+        }
+        const bool injecting = !feedback_.empty();
+        if (injecting) {
+            previous_ = feedback_.front();
+            feedback_.pop_front();
+        }
+        auto result = stages_->step(frame, previous_);
+        consumed_ = false;
+        if (result.frame != frames_ || result.user_frame != frames_ - 1)
+            throw std::runtime_error("AmphionLive: invalid fusion clock");
+        ++frames_;
+        previous_ = FusionTokens::pad;
+        if (frames_ == 1 || muted_ || input.hold || injecting) return;
+        if (speaking_ && result.yield_probability >= .5f) {
+            cancel_reply();
+            turns_.yield(false);
+            published_ = played_;
+            cut = base + played_;
+            out.audio_output.reset();
+            collect(out);
+            return;
+        }
+        if (delayed_) {
+            stages_->text(*delayed_, false);
+            delayed_.reset();
+        }
+        if (result.logits.empty()) throw std::runtime_error("AmphionLive: empty prediction");
+        token(static_cast<int32_t>(std::max_element(result.logits.begin(), result.logits.end()) -
+                                   result.logits.begin()));
+        if (speaking_ && frames_ >= next_patch_) {
+            next_patch_ += 2;
+            pull(out);
+        }
+        collect(out);
+    }
+
+public:
+    TurnKey key;
+    int64_t seq = 0;
+    int64_t base = 0;
+    std::optional<int64_t> cut;
+    ToolPolicy policy;
+
+    Stream(const Bundle & bundle, std::unique_ptr<detail::Stages> stages, const runtime::TaskRequest & request,
+           int64_t epoch)
+        : stages_(std::move(stages)), request_(request),
+          turns_(bundle, local_session_id(epoch), epoch, 30s), key{local_session_id(epoch), epoch, {}} {}
+
+    StreamEvent start() {
+        stages_->reset();
+        // Keep the encoder's actual attention, convolution and waveform caches,
+        // but hide the 38 private pairs from both fusion and the microphone.
+        for (int64_t offset = 0; offset < prime_samples; offset += 2 * hop) {
+            runtime::throw_if_cancelled(request_);
+            auto pair = stages_->push({16000, 1, offset, std::vector<float>(2 * hop)});
+            if (pair.size() != 2 || pair[0].start_sample != offset || pair[1].start_sample != offset + hop)
+                throw std::runtime_error("AmphionLive: invalid encoder prime");
+        }
+        if (!stages_->push({16000, 1, prime_samples, std::vector<float>(hop)}).empty())
+            throw std::runtime_error("AmphionLive: unexpected lag output");
+        return {};
+    }
+
+    void check_cancelled() const { runtime::throw_if_cancelled(request_); }
+
+    StreamEvent advance(std::vector<float> samples) {
+        check_cancelled();
+        StreamEvent out;
+        if (samples.size() > static_cast<size_t>(max_samples - received_))
+            throw InvalidRequestError("AmphionLive: input exceeds context");
+        const auto start = prime_samples + hop + received_;
+        received_ += static_cast<int64_t>(samples.size());
+        for (auto & frame : stages_->push({16000, 1, start, std::move(samples)}))
+            listen(std::move(frame), out);
+        return out;
+    }
+
+    std::optional<StreamEvent> drain() {
+        runtime::throw_if_cancelled(request_);
+        StreamEvent out;
+        if (!eof_) {
+            eof_ = true;
+            for (auto & frame : stages_->finish()) listen(std::move(frame), out);
+            if (speaking_ && !ending_) end_text();
+            collect(out);
+            return out;
+        }
+        if (speaking_) {
+            pull(out);
+            collect(out);
+            return out;
+        }
+        turns_.end_session();
+        collect(out);
+        return std::nullopt;
+    }
+
+    ControlStatus progress(const TurnCommand & command, int64_t played, bool interrupt) {
+        auto status = interrupt ? turns_.interrupt_output(command, played) : turns_.played_frames(command, played);
+        if (status == ControlStatus::Accepted) {
+            ++seq;
+            played_ = played;
+            if (interrupt) {
+                published_ = played;
+                muted_ = true;
+                cancel_reply();
+                turns_.take_events();
+            }
+        }
+        return status;
+    }
+
+    ControlStatus resume(const TurnCommand & command) {
+        auto status = turns_.resume_output(command, next_id());
+        if (status == ControlStatus::Accepted) {
+            ++seq;
+            muted_ = false;
+            begin(true);
+        }
+        return status;
+    }
+
+    void result(const chat::DuplexToolResult & value) {
+        if (!waiting_ || turns_.tool_result({key, seq + 1}, value, Turns::Clock::now()) != ControlStatus::Accepted)
+            throw InvalidRequestError("AmphionLive: stale or invalid tool result");
+        ++seq;
+    }
+};
+
+class Binding final : public chat::TaskSession {
+public:
+    std::weak_ptr<Stream> active;
+
+    Binding(std::shared_ptr<const Bundle> bundle, detail::OpenStages open) {
+        bind_chat(ModelEntry::family, [this, bundle, open](const runtime::TaskRequest & request, chat::HistoryMode mode) {
+            if (mode != chat::HistoryMode::Request || request.audio_input || request.text_input || request.voice ||
+                !request.input_artifacts.empty() || !request.options.empty() || !request.option_arrays.empty())
+                throw InvalidRequestError("AmphionLive: streaming PCM only, no request options");
+            runtime::throw_if_cancelled(request);
+            chat::UserTurn turn;
+            turn.output_sample_rate = LocalProfile::output_rate;
+            turn.max_audio_seconds = double(max_samples) / LocalProfile::input_rate;
+            turn.duplex = [this, bundle, open, request] {
+                auto stream = std::make_shared<Stream>(*bundle, open(), request, ++generation);
+                active = stream;
+                chat::DuplexPcmSource source;
+                source.input_rate = LocalProfile::input_rate;
+                source.start = [stream] { return stream->start(); };
+                source.advance = [stream](std::vector<float> pcm) { return stream->advance(std::move(pcm)); };
+                source.drain = [stream] { return stream->drain(); };
+                return std::make_unique<chat::Duplex>(std::move(source));
+            };
+            return turn;
+        }, {runtime::StreamingInputKind::AudioChunks, runtime::StreamingOutputKind::FinalResult, hop, .08});
+    }
+
+    std::string family() const override { return ModelEntry::family; }
+    runtime::VoiceTaskKind task_kind() const override { return runtime::VoiceTaskKind::SpeechToSpeech; }
+    runtime::RunMode run_mode() const override { return runtime::RunMode::Streaming; }
+    void prepare(const runtime::SessionPreparationRequest & request) override {
+        if (request.text || request.voice || !request.options.empty() || !request.option_arrays.empty() ||
+            (request.audio && (request.audio->sample_rate != LocalProfile::input_rate || request.audio->channels != 1 ||
+                               request.audio->max_input_samples < 0 || request.audio->max_input_samples > max_samples)))
+            throw InvalidRequestError("AmphionLive: expected mono 16000 Hz PCM without options");
+    }
+};
+
+// TaskSession owns execution and publication. The outer streaming-only interface
+// checks the original clock before Duplex can discard offsets or resample PCM.
+class LiveSession final : public Session {
+    Binding binding_;
+    int64_t offset_ = 0;
+    int64_t published_ = 0;
+
+    std::shared_ptr<Stream> active() const {
+        auto stream = binding_.active.lock();
+        if (!stream) throw InvalidRequestError("AmphionLive: no active stream");
+        return stream;
+    }
+
+public:
+    LiveSession(std::shared_ptr<const Bundle> bundle, detail::OpenStages open)
+        : binding_(std::move(bundle), std::move(open)) {}
+    std::string family() const override { return binding_.family(); }
+    runtime::VoiceTaskKind task_kind() const override { return binding_.task_kind(); }
+    runtime::RunMode run_mode() const override { return binding_.run_mode(); }
+    runtime::StreamingPolicy streaming_policy() const override { return binding_.streaming_policy(); }
+    void prepare(const runtime::SessionPreparationRequest & request) override { binding_.prepare(request); }
+    chat::Session & conversation() override { return binding_.conversation(); }
+    chat::DuplexProfile duplex_profile() const override { return chat::DuplexProfile::InteractiveTools; }
+    void set_stream_event_sink(runtime::StreamEventCallback sink) override {
+        binding_.set_stream_event_sink(std::move(sink));
+    }
+    void reset() override { binding_.reset(); }
+    void start_stream(const runtime::TaskRequest & request) override {
+        offset_ = published_ = 0;
+        binding_.start_stream(request);
+    }
+    StreamEvent process_audio_chunk(const runtime::AudioChunk & chunk) override {
+        if (chunk.sample_rate != LocalProfile::input_rate || chunk.channels != 1 || chunk.start_sample != offset_ ||
+            chunk.samples.size() > static_cast<size_t>(max_samples - offset_) ||
+            !std::all_of(chunk.samples.begin(), chunk.samples.end(), [](float x) { return std::isfinite(x); }))
+            throw InvalidRequestError("AmphionLive: expected contiguous finite mono 16000 Hz PCM");
+        try {
+            auto stream = active();
+            StreamEvent event;
+            if (chunk.samples.empty()) {
+                stream->check_cancelled();
+                return event;
+            }
+            // Commit each cut before a later pair can publish new speech,
+            // even when the caller supplies a whole recording at once.
+            auto first = chunk.samples.begin();
+            while (first != chunk.samples.end()) {
+                const auto last = first + std::min<int64_t>(2 * hop, chunk.samples.end() - first);
+                auto delta = binding_.process_audio_chunk({chunk.sample_rate, 1, offset_, std::vector<float>(first, last)});
+                offset_ += last - first;
+                first = last;
+                if (stream->cut) {
+                    if (*stream->cut < 0 || *stream->cut > published_)
+                        throw std::logic_error("AmphionLive: cut outside published audio");
+                    conversation().interrupt_output(*stream->cut);
+                    conversation().resume_output();
+                    if (event.audio_output) {
+                        auto & samples = event.audio_output->samples;
+                        const auto dropped = static_cast<size_t>(published_ - *stream->cut);
+                        if (dropped >= samples.size()) event.audio_output.reset();
+                        else samples.resize(samples.size() - dropped);
+                    }
+                    published_ = *stream->cut;
+                    stream->cut.reset();
+                }
+                if (delta.audio_output) {
+                    published_ += static_cast<int64_t>(delta.audio_output->samples.size());
+                    if (event.audio_output) runtime::append_audio_buffer(*event.audio_output, *delta.audio_output);
+                    else event.audio_output = std::move(delta.audio_output);
+                }
+                if (delta.partial_text) {
+                    if (!event.partial_text) event.partial_text.emplace();
+                    event.partial_text->text += delta.partial_text->text;
+                }
+                for (auto & artifact : delta.output_artifacts)
+                    event.output_artifacts.push_back(std::move(artifact));
+            }
+            return event;
+        } catch (...) {
+            reset();
+            throw;
+        }
+    }
+    runtime::TaskResult finish_stream() override {
+        try {
+            auto stream = active();
+            auto result = binding_.finish_stream();
+            if (stream->cut) {
+                const auto available = result.audio_output ? result.audio_output->samples.size() : 0;
+                if (*stream->cut < 0 || *stream->cut > published_ || static_cast<uint64_t>(*stream->cut) > available)
+                    throw std::logic_error("AmphionLive: final cut outside retained audio");
+                if (result.audio_output) result.audio_output->samples.resize(static_cast<size_t>(*stream->cut));
+            }
+            return result;
+        } catch (...) {
+            reset();
+            throw;
+        }
+    }
+    runtime::TaskResult finalize() override { return finish_stream(); }
+    TurnKey current_turn() const override { return active()->key; }
+    void grant_tools(ToolPolicy policy) override { active()->policy = std::move(policy); }
+    void accept_tool_result(const chat::DuplexToolResult & result) override { active()->result(result); }
+    ControlStatus played_frames(const TurnCommand & cmd, int64_t played) override {
+        return active()->progress(cmd, played, false);
+    }
+    ControlStatus interrupt_output(const TurnCommand & cmd, int64_t played) override {
+        try {
+            auto stream = active();
+            const auto status = stream->progress(cmd, played, true);
+            if (status == ControlStatus::Accepted) {
+                published_ = stream->base + played;
+                conversation().interrupt_output(published_);
+            }
+            return status;
+        } catch (...) {
+            reset();
+            throw;
+        }
+    }
+    ControlStatus resume_output(const TurnCommand & cmd) override {
+        try {
+            const auto status = active()->resume(cmd);
+            if (status == ControlStatus::Accepted) conversation().resume_output();
+            return status;
+        } catch (...) {
+            reset();
+            throw;
+        }
+    }
+};
+
+struct Installation {
+    ModelEntry installed;
+    TrustedPackage trust;
+};
+std::mutex owner_mutex;
+std::shared_ptr<const Installation> owner;
+
+struct Assets {
+    struct Resources {
+        std::filesystem::path descriptor;
+        std::filesystem::path model_root() const { return descriptor.parent_path(); }
+    } resources;
+    std::shared_ptr<const Installation> installation;
+};
+
+bool permitted(const std::filesystem::path & path) {
+    std::lock_guard<std::mutex> lock(owner_mutex);
+    return owner && path == owner->installed.path && std::filesystem::is_regular_file(path) &&
+           !std::filesystem::is_symlink(path) && std::filesystem::canonical(path) == path;
+}
+
+class Loader final : public runtime::IVoiceModelLoader {
+    std::shared_ptr<runtime::IVoiceModelLoader> spec_;
+public:
+    explicit Loader(std::shared_ptr<runtime::IVoiceModelLoader> spec) : spec_(std::move(spec)) {}
+    std::string family() const override { return ModelEntry::family; }
+    runtime::CapabilitySet advertised_capabilities() const override { return spec_->advertised_capabilities(); }
+    bool can_load(const runtime::ModelLoadRequest & request) const override {
+        return (!request.family_hint || *request.family_hint == family()) && !request.model_spec_override &&
+               !request.config_id && !request.weight_id && request.options.empty() && permitted(request.model_path);
+    }
+    runtime::ModelInspection inspect(const runtime::ModelLoadRequest & request) const override {
+        if (!can_load(request)) throw InvalidRequestError("AmphionLive: unbound descriptor or load options");
+        return spec_->inspect(request);
+    }
+    std::unique_ptr<runtime::ILoadedVoiceModel> load(const runtime::ModelLoadRequest & request) const override {
+        if (!can_load(request)) throw InvalidRequestError("AmphionLive: unbound descriptor or load options");
+        return spec_->load(request);
+    }
+};
+
+}  // namespace
+
+void bind_amphionlive_package(ModelEntry installed, TrustedPackage trust) {
+    if (installed.id.empty() || installed.path != std::filesystem::canonical(installed.path))
+        throw InvalidRequestError("AmphionLive: expected installed id and canonical descriptor");
+    detail::read_manifest(installed.path, trust);
+    std::lock_guard<std::mutex> lock(owner_mutex);
+    if (owner) throw std::logic_error("AmphionLive: package already bound");
+    owner = std::make_shared<Installation>(Installation{std::move(installed), std::move(trust)});
+}
+
+void detail::validate_profile(const runtime::TaskSpec & task, const runtime::SessionOptions & options) {
+    if (task.task != runtime::VoiceTaskKind::SpeechToSpeech || task.mode != runtime::RunMode::Streaming ||
+        !options.options.empty() || options.backend.type != core::BackendType::Cuda || options.backend.device < 0)
+        throw InvalidRequestError("AmphionLive: requires streaming S2S, explicit CUDA and no session options");
+#if !defined(ENGINE_HAS_CUDA_ISTFT) && (!defined(GGML_USE_CUDA) || defined(GGML_USE_HIP))
+    throw std::runtime_error("AmphionLive: CUDA not compiled");
+#endif
+}
+
+std::unique_ptr<Session> detail::bind_session(std::shared_ptr<const Bundle> bundle, OpenStages open) {
+    return std::make_unique<LiveSession>(std::move(bundle), std::move(open));
+}
+
+std::shared_ptr<runtime::IVoiceModelLoader> make_amphionlive_loader() {
+    runtime::SpecBackedVoiceModelConfig<Assets> config;
+    config.family = ModelEntry::family;
+    config.reads_file = permitted;
+    config.load_assets = [](const std::filesystem::path & path) {
+        if (!permitted(path)) throw InvalidRequestError("AmphionLive: descriptor not installed");
+        std::shared_ptr<const Installation> binding;
+        {
+            std::lock_guard<std::mutex> lock(owner_mutex);
+            binding = owner;
+        }
+        detail::read_manifest(path, binding->trust);
+        return std::make_shared<Assets>(Assets{{path}, std::move(binding)});
+    };
+    config.create_session = [](const runtime::TaskSpec & task, const runtime::SessionOptions & options,
+                               std::shared_ptr<const Assets> assets, auto) {
+        detail::validate_profile(task, options);
+        auto bundle = load_bundle(assets->resources.descriptor, assets->installation->trust);
+        return detail::bind_session(bundle, [bundle, backend = options.backend] {
+            return std::make_unique<CudaStages>(bundle, backend);
+        });
+    };
+    return std::make_shared<Loader>(runtime::make_spec_backed_voice_loader(std::move(config)));
+}
+
+}  // namespace engine::community_models::amphionlive
