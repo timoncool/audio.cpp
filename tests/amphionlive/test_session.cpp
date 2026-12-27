@@ -35,6 +35,8 @@ struct Trace {
     int consumed = 0;
     bool oom = false;
     bool tool = false;
+    bool speech_before_tool = false;
+    bool consecutive = false;
     std::vector<float> states;
     std::vector<int32_t> previous;
     std::vector<int64_t> pulls;
@@ -45,6 +47,7 @@ struct Tiny : amph::detail::Stages {
     std::deque<float> pcm;
     int64_t position = 0;
     int64_t clock = 0;
+    bool terminal = false;
     float state = 0;
     float pending = 0;
     bool ended = false;
@@ -90,6 +93,8 @@ struct Tiny : amph::detail::Stages {
 
     amph::FusionResult step(const amph::PerceptionFrame & input, int32_t previous) override {
         require(input.start_sample == clock * hop, "public time shifted");
+        require(!terminal, "fusion stepped after terminal frame");
+        terminal = input.valid_samples < hop || clock == 4095;
         trace.states.push_back(input.hidden.at(0));
         trace.previous.push_back(previous);
         amph::FusionResult output{};
@@ -97,10 +102,15 @@ struct Tiny : amph::detail::Stages {
         output.user_frame = output.frame - 1;
         const float value = input.hidden.at(1);
         int32_t id = value > 0 ? (value > .5f ? 2 : 1) : Tokens::pad;
+        if (trace.consecutive && output.frame == 2) id = Tokens::im_end;
+        if (trace.consecutive && output.frame == 3) id = Tokens::im_start;
         if (trace.tool) {
-            if (output.frame == 1) id = Tokens::tool_call;
-            if (output.frame == 2) id = 3;
-            if (output.frame == 3) id = Tokens::tool_call_end;
+            const auto start = trace.speech_before_tool ? 2 : 1;
+            if (output.frame == start) id = Tokens::tool_call;
+            if (output.frame == start + 1) id = 3;
+            if (output.frame == start + 2) id = Tokens::tool_call_end;
+            if (previous == Tokens::tool_response_end) id = Tokens::im_start;
+            if (previous == Tokens::im_start) id = 2;
         }
         output.logits.resize(id + 1);
         output.logits[id] = 1;
@@ -108,7 +118,10 @@ struct Tiny : amph::detail::Stages {
         return output;
     }
 
-    void consumed() override { ++trace.consumed; }
+    void consumed() override {
+        require(!terminal, "consumed marker after terminal frame");
+        ++trace.consumed;
+    }
     std::string decode(int32_t id) override {
         if (id == Tokens::tool_call_end) return "</tool_call>";
         if (id == 3) return "<function=ping></function>";
@@ -279,6 +292,9 @@ void profile() {
     Trace t;
     auto s = session(t);
     runtime::TaskRequest invalid;
+    require(s->duplex_profile() == chat::DuplexProfile::Unsupported &&
+            s->streaming_policy().preferred_audio_chunk_samples == hop,
+            "native session advertised incompatible 24 kHz transport");
     invalid.option_arrays["voice_ref"] = {"x"};
     rejects<runtime::InvalidRequestError>([&] { s->start_stream(invalid); }, "request options accepted");
     require(t.live == 0, "allocated before validation");
@@ -385,6 +401,213 @@ void playback() {
             "yield on last buffered frame did not trim to played prefix");
 }
 
+void delayed_playback() {
+    using Status = amph::ControlStatus;
+    for (int played : {0, 1, 3}) {
+        Trace t;
+        t.consecutive = true;
+        auto s = session(t);
+        s->start_stream({});
+        auto first = s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0}));
+        require(first.audio_output && first.audio_output->samples == std::vector<float>{.25f, .25f, .125f} &&
+                t.previous == std::vector<int32_t>{Tokens::pad, Tokens::pad, 1, Tokens::im_end, Tokens::im_start, 2},
+                "draining speech lost thinker history or mixed replies");
+        auto key = s->current_turn();
+        require(key.reply_id == "r1", "synthesis completion retired unplayed reply");
+        if (played) {
+            require(s->played_frames({key, 1}, played) == Status::Accepted, "late playback feedback rejected");
+            if (played == 1) {
+                require(s->interrupt_output({key, 2}, 1) == Status::Accepted, "late interruption rejected");
+                auto cut = s->finish_stream();
+                require(cut.audio_output && cut.audio_output->samples == std::vector<float>{.25f},
+                        "late interruption retained unplayed speech");
+                continue;
+            }
+            auto next = s->process_audio_chunk(blocks(5, {0, 0}));
+            require(next.partial_text && next.partial_text->text == "b" && s->current_turn().reply_id == "r2",
+                    "ack did not release pending reply");
+        } else {
+            runtime::IStreamingVoiceTaskSession & plain = *s;
+            auto next = plain.process_audio_chunk(blocks(5, {0, 0}));
+            require(next.partial_text && next.partial_text->text == "b" && next.audio_output &&
+                    next.audio_output->samples == std::vector<float>{.75f, .75f} && !next.is_final,
+                    "plain streaming blocked the second reply until EOF");
+        }
+        auto result = s->finish_stream();
+        require(result.text_output && result.text_output->text == "ab" && result.audio_output &&
+                result.audio_output->samples == std::vector<float>{.25f, .25f, .125f, .75f, .75f, .125f},
+                "queued reply lost at playback boundary or EOF");
+    }
+}
+
+void queued_playback() {
+    using Status = amph::ControlStatus;
+    for (bool acknowledge : {false, true}) {
+        Trace t;
+        t.consecutive = true;
+        auto s = session(t);
+        s->start_stream({});
+        auto both = s->process_audio_chunk(blocks(0, {.25f, 0, 0, .75f, 0, 0, 0}));
+        require(both.audio_output && both.audio_output->samples ==
+                std::vector<float>{.25f, .25f, .125f, .75f, .75f}, "second reply blocked without feedback");
+        auto first = s->current_turn();
+        require(first.reply_id == "r1", "first reply retired before first feedback");
+        require(s->played_frames({first, 1}, 4) == Status::InvalidCursor, "cursor crossed reply boundary");
+        if (acknowledge) {
+            require(s->played_frames({first, 1}, 3) == Status::Accepted, "queued acknowledgement rejected");
+            auto second = s->current_turn();
+            require(second.reply_id == "r2" && s->interrupt_output({first, 2}, 1) == Status::Stale &&
+                    s->interrupt_output({second, 2}, 1) == Status::Accepted, "queued control sequence mismatch");
+        } else {
+            require(s->interrupt_output({first, 1}, 1) == Status::Accepted &&
+                    s->resume_output({first, 2}) == Status::Accepted, "late first cut or resume rejected");
+            require(s->current_turn().reply_id == "r3", "resume reused cancelled reply");
+            require(s->interrupt_output({s->current_turn(), 3}, 0) == Status::Accepted, "resumed cut rejected");
+        }
+        auto result = s->finish_stream();
+        const auto expected = acknowledge ? std::vector<float>{.25f, .25f, .125f, .75f} : std::vector<float>{.25f};
+        require(result.audio_output && result.audio_output->samples == expected, "queued cut kept unplayed audio");
+    }
+}
+
+void terminal_yield() {
+    for (bool restart : {false, true}) {
+        Trace t;
+        auto s = session(t);
+        std::vector<float> sink;
+        s->set_stream_event_sink([&](const runtime::StreamEvent & e) {
+            if (e.audio_output) sink.insert(sink.end(), e.audio_output->samples.begin(), e.audio_output->samples.end());
+        });
+        s->start_stream({});
+        s->process_audio_chunk(blocks(0, {.25f, .25f, .25f}));
+        require(s->played_frames({s->current_turn(), 1}, 1) == amph::ControlStatus::Accepted,
+                "terminal yield prefix rejected");
+        auto tail = blocks(3, {-.5f});
+        if (restart) tail.samples.push_back(.75f);
+        else tail.samples.resize(1);
+        s->process_audio_chunk(tail);
+        auto result = s->finish_stream();
+        const auto suffix = restart ? std::vector<float>{.75f, .75f, .125f} : std::vector<float>{};
+        std::vector<float> expected{.25f};
+        expected.insert(expected.end(), suffix.begin(), suffix.end());
+        require(result.audio_output && result.audio_output->samples == expected && sink == suffix &&
+                t.consumed == (restart ? 1 : 0), "terminal yield cut crossed into next reply or marked final frame");
+    }
+
+    Trace t;
+    auto s = session(t);
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.25f, .25f, .25f}));
+    require(s->played_frames({s->current_turn(), 1}, 1) == amph::ControlStatus::Accepted,
+            "context boundary prefix rejected");
+    auto pair = blocks(3, {.25f, .25f});
+    for (int64_t i = 3; i < 4093; i += 2) {
+        pair.start_sample = i * hop;
+        s->process_audio_chunk(pair);
+    }
+    auto last = s->process_audio_chunk(blocks(4093, {.25f, -.5f}));
+    auto result = s->finish_stream();
+    require(t.states.size() == 4096 && !t.consumed && last.output_artifacts.size() == 1 &&
+            result.audio_output && result.audio_output->samples == std::vector<float>{.25f},
+            "yield on last context position lost prefix or marked exhausted fusion");
+}
+
+void tool_wait_yield() {
+    Trace t;
+    t.tool = t.speech_before_tool = true;
+    auto s = session(t);
+    s->start_stream({});
+    s->grant_tools({{"ping", {}}});
+    auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+    require(call.audio_output && call.audio_output->samples == std::vector<float>{.25f, .25f, .125f} &&
+            call.output_artifacts.size() == 1 && call.output_artifacts.front().meta.at("name") == "ping",
+            "missing speech tail before tool hold");
+    const auto id = call.output_artifacts.front().meta.at("call_id");
+    require(s->played_frames({s->current_turn(), 1}, 1) == amph::ControlStatus::Accepted,
+            "tool wait refused played prefix");
+    auto cut = s->process_audio_chunk(blocks(5, {-.5f, 0}));
+    require(cut.output_artifacts.size() == 1 && cut.output_artifacts.front().id == "studio.duplex.v1.yield" &&
+            t.consumed == 1 && t.states.size() == 8, "tool hold suppressed yield or stopped listening");
+    rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "ok"}); },
+                                          "cancelled call accepted a late result");
+    auto result = s->finish_stream();
+    require(result.audio_output && result.audio_output->samples == std::vector<float>{.25f},
+            "tool hold retained unplayed tail");
+}
+
+void tool_playback_boundaries() {
+    for (bool speech : {false, true}) {
+        Trace t;
+        t.tool = true;
+        t.speech_before_tool = speech;
+        auto s = session(t);
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        const auto id = call.output_artifacts.at(0).meta.at("call_id");
+        if (speech)
+            require(s->played_frames({s->current_turn(), 1}, 3) == amph::ControlStatus::Accepted,
+                    "full tool prefix rejected");
+        auto yielded = s->process_audio_chunk(blocks(5, {-.5f, 0}));
+        require(yielded.output_artifacts.size() == 1 &&
+                yielded.output_artifacts.front().id == "studio.duplex.v1.yield", "silent tool hold suppressed yield");
+        rejects<runtime::InvalidRequestError>([&] { s->accept_tool_result({id, "ok"}); },
+                                              "yielded tool resumed with late result");
+        s->finish_stream();
+    }
+    for (bool interrupt : {false, true}) {
+        Trace t;
+        t.tool = t.speech_before_tool = true;
+        auto s = session(t);
+        s->start_stream({});
+        s->grant_tools({{"ping", {}}});
+        auto call = s->process_audio_chunk(blocks(0, {.25f, 0, 0, 0, 0}));
+        auto key = s->current_turn();
+        s->accept_tool_result({call.output_artifacts.at(0).meta.at("call_id"), "ok"});
+        s->process_audio_chunk(blocks(5, {0, 0}));
+        require(s->current_turn().reply_id == key.reply_id &&
+                s->played_frames({key, 2}, 1) == amph::ControlStatus::Accepted,
+                "tool result retired unplayed prefix during injection");
+        if (interrupt) {
+            require(s->interrupt_output({key, 3}, 1) == amph::ControlStatus::Accepted,
+                    "manual interruption during feedback rejected");
+        } else {
+            auto yielded = s->process_audio_chunk(blocks(7, {-.5f, 0}));
+            require(yielded.output_artifacts.at(0).id == "studio.duplex.v1.yield",
+                    "yield during feedback suppressed");
+        }
+        auto result = s->finish_stream();
+        require(result.audio_output && result.audio_output->samples == std::vector<float>{.25f},
+                "fast tool result made speech irrevocable");
+    }
+}
+
+void terminal_artifacts() {
+    for (bool tool : {false, true}) {
+        for (bool with_sink : {false, true}) {
+            Trace t;
+            t.tool = tool;
+            auto s = session(t);
+            std::vector<runtime::VoiceArtifact> events;
+            if (with_sink) s->set_stream_event_sink([&](const runtime::StreamEvent & event) {
+                events.insert(events.end(), event.output_artifacts.begin(), event.output_artifacts.end());
+            });
+            s->start_stream({});
+            s->grant_tools({{"ping", {}}});
+            auto input = tool ? blocks(0, {0, 0, 0}) : blocks(0, {.25f, 0, -.5f});
+            input.samples.resize(2 * hop + 1);
+            auto delta = s->process_audio_chunk(input);
+            require(delta.output_artifacts.empty() && events.empty(), "terminal control published too early");
+            auto result = s->finish_stream();
+            const auto & artifacts = with_sink ? events : result.output_artifacts;
+            require(artifacts.size() == 1 && (!with_sink || result.output_artifacts.empty()) &&
+                    artifacts.front().id == (tool ? "studio.duplex.v1.tool_call" : "studio.duplex.v1.yield"),
+                    "terminal control missing or duplicated");
+            if (tool) require(artifacts.front().meta.at("name") == "ping", "terminal tool payload lost");
+        }
+    }
+}
+
 void tools_and_rollback() {
     Trace t;
     auto s = session(t);
@@ -420,7 +643,13 @@ void tools_and_rollback() {
             require(t.previous.at(6) == Tokens::im_start && t.previous.at(7) == Tokens::tool_response &&
                     t.previous.at(8) == 11 && t.previous.at(9) == Tokens::tool_response_end,
                     "tool result not fed into fusion");
-            s->finish_stream();
+            auto resumed = s->process_audio_chunk(blocks(9, {0, 0}));
+            require(t.previous.at(10) == Tokens::im_start && t.previous.at(11) == 2 &&
+                    resumed.partial_text && resumed.partial_text->text == "b",
+                    "prediction at tool response terminator was lost");
+            auto result = s->finish_stream();
+            require(result.audio_output && result.audio_output->samples == std::vector<float>{.75f, .75f, .125f},
+                    "tool continuation not synthesized");
         }
         require(!t.live, "stages survived request");
     }
@@ -440,6 +669,18 @@ int main() {
         std::cout << "passed: empty_chunk_cancel\n";
         playback();
         std::cout << "passed: playback\n";
+        delayed_playback();
+        std::cout << "passed: delayed_playback\n";
+        queued_playback();
+        std::cout << "passed: queued_playback\n";
+        terminal_yield();
+        std::cout << "passed: terminal_yield\n";
+        tool_wait_yield();
+        std::cout << "passed: tool_wait_yield\n";
+        tool_playback_boundaries();
+        std::cout << "passed: tool_playback_boundaries\n";
+        terminal_artifacts();
+        std::cout << "passed: terminal_artifacts\n";
         tools_and_rollback();
         std::cout << "passed: tools_and_rollback\n";
     } catch (const std::exception & e) {

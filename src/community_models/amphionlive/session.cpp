@@ -92,7 +92,20 @@ class Stream {
     bool speaking_ = false;
     bool ending_ = false;
     bool muted_ = false;
-    bool consumed_ = false;
+    bool consume_next_ = false;
+    bool awaiting_playback_ = false;
+    int64_t tail_frame_ = 0;
+    struct Playback {
+        TurnKey key;
+        int64_t base;
+        int64_t published;
+        int64_t played;
+    };
+    // Synthesis can run ahead of playback by at most the session frame budget.
+    // Commands for older audio advance the wire sequence, not Turns' sequence.
+    std::deque<Playback> playback_;
+    int64_t turn_seq_ = 0;
+    TurnKey interrupted_;
     std::string envelope_;
     bool envelope_complete_ = false;
     bool waiting_ = false;
@@ -100,18 +113,25 @@ class Stream {
     int64_t next_patch_ = 0;
     int64_t patches_ = 0;
     std::deque<int32_t> feedback_;
+    std::deque<int32_t> predictions_;
     std::optional<std::string> delayed_;
     int64_t published_ = 0;
     int64_t played_ = 0;
 
     std::string next_id() const { return "r" + std::to_string(reply_ + 1); }
 
+    void retire_audio() {
+        if (played_ < published_) playback_.push_back({key, base, published_, played_});
+        base += published_;
+        published_ = played_ = 0;
+        awaiting_playback_ = false;
+    }
+
     void begin(bool resumed = false, bool speech = true) {
+        retire_audio();
         key.reply_id = next_id();
         if (!resumed) turns_.start_reply(key.reply_id);
         ++reply_;
-        base += published_;
-        published_ = played_ = 0;
         if (speech) {
             stages_->begin_reply(reply_);
             speaking_ = true;
@@ -119,18 +139,23 @@ class Stream {
         }
     }
 
-    void collect(StreamEvent & out) {
-        for (const auto & event : turns_.take_events()) {
-            if (std::holds_alternative<ReplyDone>(event.payload)) {
+    void collect(StreamEvent & out, bool yielded = false) {
+        for (auto & event : turns_.take_events()) {
+            // Turns closes a pending call with ToolRejected instead of Yield.
+            if (yielded && std::holds_alternative<ToolRejected>(event.payload)) event.payload = Yield{false};
+            if (std::holds_alternative<ReplyDone>(event.payload) && event.source.reply_id == key.reply_id) {
                 waiting_ = false;
+                retire_audio();
                 key.reply_id.clear();
             }
             auto delta = event.stream_event();
             if (!delta) continue;
             if (!out.partial_text) out.partial_text.emplace();
             if (delta->partial_text) out.partial_text->text += delta->partial_text->text;
-            for (auto & artifact : delta->output_artifacts)
+            for (auto & artifact : delta->output_artifacts) {
+                if (eof_) terminal_artifacts.push_back(artifact);
                 out.output_artifacts.push_back(std::move(artifact));
+            }
         }
     }
 
@@ -141,9 +166,10 @@ class Stream {
         envelope_complete_ = false;
         delayed_.reset();
         feedback_.clear();
+        predictions_.clear();
+        awaiting_playback_ = false;
         previous_ = FusionTokens::pad;
-        if (!consumed_) stages_->consumed();
-        consumed_ = true;
+        consume_next_ = true;
     }
 
     void publish_call() {
@@ -173,24 +199,29 @@ class Stream {
         }
         if (stages_->finished()) {
             speaking_ = ending_ = false;
-            if (envelope_.empty()) turns_.eos();
-            else if (envelope_complete_) publish_call();
+            if (envelope_.empty()) {
+                turns_.end_audio();
+                awaiting_playback_ = !eof_ && played_ < published_;
+                tail_frame_ = frames_;
+                if (!awaiting_playback_) turns_.eos();
+            } else if (envelope_complete_) publish_call();
         }
     }
 
-    void end_text() {
+    void flush_text() {
         if (delayed_) {
             stages_->text(*delayed_, false);
             delayed_.reset();
         }
+    }
+
+    void end_text() {
+        flush_text();
         stages_->text({}, true);
         ending_ = true;
     }
 
     void token(int32_t id) {
-        if (envelope_complete_) return;
-        if (ending_ && envelope_.empty() && id != FusionTokens::tool_call) return;
-        previous_ = id;
         if (!envelope_.empty()) {
             if (id == FusionTokens::im_end || id == FusionTokens::pad) {
                 envelope_.clear();
@@ -220,6 +251,18 @@ class Stream {
         }
     }
 
+    void deliver_predictions() {
+        if (awaiting_playback_ && !eof_ && (frames_ - 1) / 2 == (tail_frame_ - 1) / 2) return;
+        while (!predictions_.empty() && !waiting_ && !envelope_complete_) {
+            runtime::throw_if_cancelled(request_);
+            const auto id = predictions_.front();
+            if (ending_ && envelope_.empty() && id != FusionTokens::tool_call) break;
+            predictions_.pop_front();
+            flush_text();
+            token(id);
+        }
+    }
+
     void listen(PerceptionFrame frame, StreamEvent & out) {
         runtime::throw_if_cancelled(request_);
         frame.start_sample -= prime_samples;
@@ -229,8 +272,8 @@ class Stream {
         collect(out);
         if (input.result) {
             waiting_ = false;
-            turns_.eos();
-            collect(out);
+            awaiting_playback_ = played_ < published_;
+            tail_frame_ = frames_;
             auto ids = stages_->encode(input.result->result);
             if (ids.size() + 3 > static_cast<size_t>(capacity - frames_))
                 throw std::runtime_error("AmphionLive: tool response exceeds context");
@@ -244,29 +287,43 @@ class Stream {
             previous_ = feedback_.front();
             feedback_.pop_front();
         }
+        // A terminal partial frame or a full context cannot accept a marker.
+        if (consume_next_) {
+            stages_->consumed();
+            consume_next_ = false;
+        }
         auto result = stages_->step(frame, previous_);
-        consumed_ = false;
         if (result.frame != frames_ || result.user_frame != frames_ - 1)
             throw std::runtime_error("AmphionLive: invalid fusion clock");
         ++frames_;
         previous_ = FusionTokens::pad;
-        if (frames_ == 1 || muted_ || input.hold || injecting) return;
-        if (speaking_ && result.yield_probability >= .5f) {
+        if (frames_ == 1 || muted_) return;
+        if ((speaking_ || awaiting_playback_ || input.hold || injecting || !envelope_.empty() || !playback_.empty()) &&
+            result.yield_probability >= .5f) {
             cancel_reply();
-            turns_.yield(false);
+            if (!key.reply_id.empty()) turns_.yield(false);
+            if (!playback_.empty()) {
+                base = playback_.front().base;
+                played_ = playback_.front().played;
+                playback_.clear();
+            }
             published_ = played_;
             cut = base + played_;
             out.audio_output.reset();
-            collect(out);
+            collect(out, true);
             return;
         }
-        if (delayed_) {
-            stages_->text(*delayed_, false);
-            delayed_.reset();
-        }
+        if (input.hold || !feedback_.empty()) return;
+        flush_text();
         if (result.logits.empty()) throw std::runtime_error("AmphionLive: empty prediction");
-        token(static_cast<int32_t>(std::max_element(result.logits.begin(), result.logits.end()) -
-                                   result.logits.begin()));
+        previous_ = static_cast<int32_t>(std::max_element(result.logits.begin(), result.logits.end()) -
+                                         result.logits.begin());
+        if (!envelope_complete_) {
+            if (previous_ != FusionTokens::pad || !predictions_.empty() ||
+                (!ending_ && !awaiting_playback_) || !envelope_.empty())
+                predictions_.push_back(previous_);
+            deliver_predictions();
+        }
         if (speaking_ && frames_ >= next_patch_) {
             next_patch_ += 2;
             pull(out);
@@ -276,6 +333,7 @@ class Stream {
 
 public:
     TurnKey key;
+    std::vector<runtime::VoiceArtifact> terminal_artifacts;
     int64_t seq = 0;
     int64_t base = 0;
     std::optional<int64_t> cut;
@@ -321,6 +379,17 @@ public:
         if (!eof_) {
             eof_ = true;
             for (auto & frame : stages_->finish()) listen(std::move(frame), out);
+            if (awaiting_playback_) {
+                awaiting_playback_ = false;
+                turns_.eos();
+            }
+            deliver_predictions();
+            if (speaking_ && !ending_) end_text();
+            collect(out);
+            return out;
+        }
+        if (!predictions_.empty() && !waiting_ && !speaking_) {
+            deliver_predictions();
             if (speaking_ && !ending_) end_text();
             collect(out);
             return out;
@@ -335,34 +404,76 @@ public:
         return std::nullopt;
     }
 
+    const TurnKey & playback_key() const {
+        if (muted_) return interrupted_;
+        return playback_.empty() ? key : playback_.front().key;
+    }
+
+    bool matches(const TurnCommand & command) const {
+        const auto & target = playback_key();
+        return !target.reply_id.empty() && command.seq == seq + 1 && command.target.session_id == target.session_id &&
+               command.target.epoch == target.epoch && command.target.reply_id == target.reply_id;
+    }
+
     ControlStatus progress(const TurnCommand & command, int64_t played, bool interrupt) {
-        auto status = interrupt ? turns_.interrupt_output(command, played) : turns_.played_frames(command, played);
-        if (status == ControlStatus::Accepted) {
-            ++seq;
-            played_ = played;
-            if (interrupt) {
-                published_ = played;
-                muted_ = true;
-                cancel_reply();
-                turns_.take_events();
+        if (muted_ || !matches(command)) return ControlStatus::Stale;
+        if (!playback_.empty()) {
+            auto & head = playback_.front();
+            if (played < head.played || played > head.published || (!interrupt && played == head.played))
+                return ControlStatus::InvalidCursor;
+            if (!interrupt) {
+                head.played = played;
+                if (played == head.published) playback_.pop_front();
+                ++seq;
+                return ControlStatus::Accepted;
             }
         }
-        return status;
+        if (!key.reply_id.empty()) {
+            TurnCommand local{key, turn_seq_ + 1};
+            auto status = interrupt ? turns_.interrupt_output(local, playback_.empty() ? played : played_)
+                                    : turns_.played_frames(local, played);
+            if (status != ControlStatus::Accepted) return status;
+            ++turn_seq_;
+        }
+        ++seq;
+        played_ = played;
+        if (interrupt) {
+            interrupted_ = command.target;
+            if (!playback_.empty()) base = playback_.front().base;
+            playback_.clear();
+            published_ = played;
+            muted_ = true;
+            cancel_reply();
+            turns_.take_events();
+        } else if (awaiting_playback_ && played_ == published_) {
+            awaiting_playback_ = false;
+            if (feedback_.empty()) {
+                turns_.eos();
+                turns_.take_events();
+                key.reply_id.clear();
+            }
+        }
+        return ControlStatus::Accepted;
     }
 
     ControlStatus resume(const TurnCommand & command) {
-        auto status = turns_.resume_output(command, next_id());
-        if (status == ControlStatus::Accepted) {
-            ++seq;
-            muted_ = false;
-            begin(true);
+        if (!muted_ || !matches(command)) return ControlStatus::Stale;
+        const bool suspended = !key.reply_id.empty();
+        if (suspended) {
+            auto status = turns_.resume_output({key, turn_seq_ + 1}, next_id());
+            if (status != ControlStatus::Accepted) return status;
+            ++turn_seq_;
         }
-        return status;
+        ++seq;
+        muted_ = false;
+        begin(suspended);
+        return ControlStatus::Accepted;
     }
 
     void result(const chat::DuplexToolResult & value) {
-        if (!waiting_ || turns_.tool_result({key, seq + 1}, value, Turns::Clock::now()) != ControlStatus::Accepted)
+        if (!waiting_ || turns_.tool_result({key, turn_seq_ + 1}, value, Turns::Clock::now()) != ControlStatus::Accepted)
             throw InvalidRequestError("AmphionLive: stale or invalid tool result");
+        ++turn_seq_;
         ++seq;
     }
 };
@@ -409,6 +520,7 @@ public:
 // checks the original clock before Duplex can discard offsets or resample PCM.
 class LiveSession final : public Session {
     Binding binding_;
+    bool has_sink_ = false;
     int64_t offset_ = 0;
     int64_t published_ = 0;
 
@@ -427,8 +539,9 @@ public:
     runtime::StreamingPolicy streaming_policy() const override { return binding_.streaming_policy(); }
     void prepare(const runtime::SessionPreparationRequest & request) override { binding_.prepare(request); }
     chat::Session & conversation() override { return binding_.conversation(); }
-    chat::DuplexProfile duplex_profile() const override { return chat::DuplexProfile::InteractiveTools; }
+    chat::DuplexProfile duplex_profile() const override { return chat::DuplexProfile::Unsupported; }
     void set_stream_event_sink(runtime::StreamEventCallback sink) override {
+        has_sink_ = static_cast<bool>(sink);
         binding_.set_stream_event_sink(std::move(sink));
     }
     void reset() override { binding_.reset(); }
@@ -492,11 +605,15 @@ public:
         try {
             auto stream = active();
             auto result = binding_.finish_stream();
+            if (!has_sink_) result.output_artifacts = std::move(stream->terminal_artifacts);
             if (stream->cut) {
                 const auto available = result.audio_output ? result.audio_output->samples.size() : 0;
-                if (*stream->cut < 0 || *stream->cut > published_ || static_cast<uint64_t>(*stream->cut) > available)
+                if (*stream->cut < 0 || *stream->cut > published_ || static_cast<uint64_t>(published_) > available)
                     throw std::logic_error("AmphionLive: final cut outside retained audio");
-                if (result.audio_output) result.audio_output->samples.resize(static_cast<size_t>(*stream->cut));
+                if (result.audio_output) {
+                    auto & samples = result.audio_output->samples;
+                    samples.erase(samples.begin() + *stream->cut, samples.begin() + published_);
+                }
             }
             return result;
         } catch (...) {
@@ -505,7 +622,7 @@ public:
         }
     }
     runtime::TaskResult finalize() override { return finish_stream(); }
-    TurnKey current_turn() const override { return active()->key; }
+    TurnKey current_turn() const override { return active()->playback_key(); }
     void grant_tools(ToolPolicy policy) override { active()->policy = std::move(policy); }
     void accept_tool_result(const chat::DuplexToolResult & result) override { active()->result(result); }
     ControlStatus played_frames(const TurnCommand & cmd, int64_t played) override {
