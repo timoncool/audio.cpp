@@ -4,6 +4,7 @@ name: studio macOS server
 # tag (server-<sha>). Nothing is kept as a workflow artifact.
 on:
   push:
+    branches: ['validation/studio-mac-*']
     tags:
       - 'server-*'
   workflow_dispatch:
@@ -19,17 +20,18 @@ jobs:
   macos-arm64-metal:
     runs-on: macos-15
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='@loader_path' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_VULKAN=OFF -DGGML_METAL=ON -DENGINE_ENABLE_METAL=ON \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF \
             -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF \
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF -DAUDIOCPP_USE_SYSTEM_OPENSSL=OFF \
             "-DAUDIOCPP_VERSION=${TAG#server-}" -DAUDIOCPP_MODEL_SET=full
@@ -42,15 +44,24 @@ jobs:
           cp "$exe" dist/
           find build/bin -maxdepth 1 -name '*.dylib' -exec cp -P {} dist/ \; 2>/dev/null || true
           cp LICENSE dist/
+          for bin in dist/audiocpp_server dist/*.dylib; do
+            [ -e "$bin" ] || continue
+            lipo -verify_arch arm64 "$bin"
+            xcrun vtool -arch arm64 -show-build "$bin" | awk '
+              $1 == "minos" {print; seen=1; split($2,v,/[.]/); if (v[1]>13 || (v[1]==13 && (v[2]+0>0 || v[3]+0>0))) bad=1}
+              END {exit (!seen || bad)}'
+          done
           otool -L dist/audiocpp_server
           otool -l dist/audiocpp_server | grep -A2 LC_RPATH
-          ./dist/audiocpp_server --help | head -3
+          ./dist/audiocpp_server --help > help.txt
+          head -3 help.txt
           version=$(./dist/audiocpp_server --version | head -1)
           [ "$version" = "audio.cpp ${TAG#server-}" ] || { echo "the program says '$version', not 'audio.cpp ${TAG#server-}'"; exit 1; }
           name=audiocpp-server-macos-arm64-metal.tar.gz
           tar -czf "$name" -C dist .
           shasum -a 256 "$name"; stat -f '%z %N' "$name"
       - name: Attach to the release
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" audiocpp-server-macos-arm64-metal.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
