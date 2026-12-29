@@ -149,9 +149,10 @@ using namespace std::chrono_literals;
 using runtime::InvalidRequestError;
 using runtime::StreamEvent;
 constexpr int64_t hop = PerceptionFrame::samples;
-constexpr int64_t prime_samples = 76 * hop;
-constexpr int64_t capacity = 4096;
-constexpr int64_t max_samples = (capacity - 1) * hop;
+constexpr int64_t prime_samples = SessionExecution::prime_frames * hop;
+constexpr int64_t lag_samples = SessionExecution::lag_frames * hop;
+constexpr int64_t capacity = SessionExecution::capacity;
+constexpr int64_t max_samples = capacity * hop - lag_samples;
 
 struct Verified {
     std::shared_ptr<const Bundle> bundle;
@@ -197,6 +198,7 @@ public:
         lease.check();
     }
 
+    SessionExecution execution() const override { return {execution_.config(), backbone_.stats()}; }
     void reset() override {
         perception_.reset();
         stream_ = fusion_.create_stream(capacity);
@@ -231,6 +233,7 @@ std::string local_session_id(int64_t epoch) {
 class Stream {
     std::shared_ptr<const Bundle> bundle_;
     std::unique_ptr<detail::Stages> stages_;
+    const SessionObserver & observer_;
     runtime::TaskRequest request_;
     Turns turns_;
     int64_t received_ = 0;
@@ -286,6 +289,7 @@ class Stream {
         if (speech) {
             check_cancelled();
             stages_->begin_reply(reply_);
+            if (observer_.begin_reply) observer_.begin_reply(key, reply_);
             check_cancelled();
             speaking_ = true;
             next_patch_ = frames_ + Bundle::speech_delay_frames;
@@ -357,7 +361,8 @@ class Stream {
         runtime::throw_if_cancelled(request_);
         auto audio = stages_->pull();
         check_cancelled();
-        if (ending_ && audio.samples.empty() && !stages_->finished())
+        const bool finished = stages_->finished();
+        if (ending_ && audio.samples.empty() && !finished)
             throw std::runtime_error("AmphionLive: stalled vocoder after text end");
         if (!audio.samples.empty()) {
             if (++patches_ > capacity) throw std::runtime_error("AmphionLive: speech budget exhausted");
@@ -365,12 +370,18 @@ class Stream {
             if (audio.sample_rate != LocalProfile::output_rate || audio.channels != 1 ||
                 audio.samples.size() > detail::patch_samples)
                 throw std::runtime_error("AmphionLive: invalid speech patch");
+        }
+        if (observer_.audio) {
+            observer_.audio({key, frames_ - 1, published_, audio, finished});
+            check_cancelled();
+        }
+        if (!audio.samples.empty()) {
             turns_.published_frames(static_cast<int64_t>(audio.samples.size()));
             published_ += static_cast<int64_t>(audio.samples.size());
             if (out.audio_output) runtime::append_audio_buffer(*out.audio_output, audio);
             else out.audio_output = std::move(audio);
         }
-        if (stages_->finished()) {
+        if (finished) {
             // Playback owns PCM, not the completed Talker's decode history.
             stages_->cancel();
             speaking_ = ending_ = false;
@@ -383,11 +394,19 @@ class Stream {
         }
     }
 
+    void speech_text(std::string_view delta, bool end) {
+        stages_->text(delta, end);
+        if (observer_.speech_text) {
+            observer_.speech_text(key, delta, end);
+            check_cancelled();
+        }
+    }
+
     void flush_text() {
         if (delayed_) {
             speech_bytes_ += *delayed_;
             auto prefix = text::consume_utf8_prefix(speech_bytes_);
-            if (!prefix.empty()) stages_->text(prefix, false);
+            if (!prefix.empty()) speech_text(prefix, false);
             delayed_.reset();
         }
     }
@@ -395,10 +414,10 @@ class Stream {
     void end_text() {
         flush_text();
         if (!speech_bytes_.empty()) {
-            stages_->text(text::repair_utf8(speech_bytes_), false);
+            speech_text(text::repair_utf8(speech_bytes_), false);
             speech_bytes_.clear();
         }
-        stages_->text({}, true);
+        speech_text({}, true);
         ending_ = true;
     }
 
@@ -482,8 +501,12 @@ class Stream {
         // not close the reply opened by im_start.
         fusion_open_ = !consumed && input_token != FusionTokens::im_end &&
                        (fusion_open_ || input_token == FusionTokens::im_start);
-        if (result.frame != frames_ || result.user_frame != frames_ - 1)
+        if (result.frame != frames_ || result.user_frame != frames_ - SessionExecution::lag_frames)
             throw std::runtime_error("AmphionLive: invalid fusion clock");
+        if (observer_.frame) {
+            observer_.frame({frame, input_token, consumed, result, stages_->execution()});
+            check_cancelled();
+        }
         ++frames_;
         previous_ = FusionTokens::pad;
         if (muted_) return;
@@ -551,8 +574,8 @@ public:
     ToolPolicy policy;
 
     Stream(std::shared_ptr<const Bundle> bundle, std::unique_ptr<detail::Stages> stages, const runtime::TaskRequest & request,
-           int64_t epoch)
-        : bundle_(std::move(bundle)), stages_(std::move(stages)), request_(request),
+           int64_t epoch, const SessionObserver & observer)
+        : bundle_(std::move(bundle)), stages_(std::move(stages)), observer_(observer), request_(request),
           turns_(*bundle_, local_session_id(epoch), epoch, 30s), key{local_session_id(epoch), epoch, {}} {}
 
     StreamEvent start() {
@@ -564,13 +587,18 @@ public:
             runtime::throw_if_cancelled(request_);
             auto pair = stages_->push({16000, 1, offset, std::vector<float>(2 * hop)});
             check_cancelled();
-            if (pair.size() != 2 || pair[0].start_sample != offset || pair[1].start_sample != offset + hop)
+            if (pair.size() != 2 || pair[0].start_sample != offset || pair[1].start_sample != offset + hop ||
+                pair[0].valid_samples != hop || pair[1].valid_samples != hop)
                 throw std::runtime_error("AmphionLive: invalid encoder prime");
         }
-        auto lag = stages_->push({16000, 1, prime_samples, std::vector<float>(hop)});
+        auto lag = stages_->push({16000, 1, prime_samples, std::vector<float>(lag_samples)});
         check_cancelled();
         if (!lag.empty())
             throw std::runtime_error("AmphionLive: unexpected lag output");
+        if (observer_.started) {
+            observer_.started(key.epoch, stages_->execution());
+            check_cancelled();
+        }
         return {};
     }
 
@@ -581,7 +609,7 @@ public:
 
     void expect_delivery(int64_t end_sample) {
         // Perception commits pairs, including the leading lag block.
-        delivery_frame_ = 2 * ((end_sample + hop) / (2 * hop));
+        delivery_frame_ = 2 * ((end_sample + lag_samples) / (2 * hop));
     }
 
     void retract_cancelled(std::vector<runtime::VoiceArtifact> & artifacts) const {
@@ -604,7 +632,7 @@ public:
         StreamEvent out;
         if (samples.size() > static_cast<size_t>(max_samples - received_))
             throw InvalidRequestError("AmphionLive: input exceeds context");
-        const auto start = prime_samples + hop + received_;
+        const auto start = prime_samples + lag_samples + received_;
         received_ += static_cast<int64_t>(samples.size());
         for (auto & frame : stages_->push({16000, 1, start, std::move(samples)}))
             listen(std::move(frame), out);
@@ -775,6 +803,7 @@ public:
 class Binding final : public chat::TaskSession {
 public:
     std::weak_ptr<Stream> active;
+    SessionObserver observer;
 
     Binding(detail::OpenBundle verify, detail::BindStages open) {
         bind_chat(ModelEntry::family, [this, verify, open](const runtime::TaskRequest & request, chat::HistoryMode mode) {
@@ -790,7 +819,7 @@ public:
                 runtime::throw_if_cancelled(request);
                 auto stages = open(bundle, request);
                 runtime::throw_if_cancelled(request);
-                auto stream = std::make_shared<Stream>(bundle, std::move(stages), request, ++generation);
+                auto stream = std::make_shared<Stream>(bundle, std::move(stages), request, ++generation, observer);
                 active = stream;
                 chat::DuplexPcmSource source;
                 source.input_rate = LocalProfile::input_rate;
@@ -842,6 +871,10 @@ public:
     void prepare(const runtime::SessionPreparationRequest & request) override { binding_.prepare(request); }
     Conversation & conversation() override { return *this; }
     bool duplex_active() const override { return !binding_.active.expired(); }
+    void set_observer(SessionObserver observer) override {
+        if (duplex_active()) throw InvalidRequestError("AmphionLive: cannot change observer during a stream");
+        binding_.observer = std::move(observer);
+    }
     chat::DuplexProfile duplex_profile() const override { return chat::DuplexProfile::Unsupported; }
     void set_stream_event_sink(runtime::StreamEventCallback sink) override {
         has_sink_ = static_cast<bool>(sink);

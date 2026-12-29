@@ -5,6 +5,7 @@
 #include "engine/community_models/amphionlive/turns.h"
 #include "engine/framework/runtime/model.h"
 
+#include <functional>
 #include <utility>
 
 namespace engine::community_models::amphionlive {
@@ -29,6 +30,40 @@ struct PlaybackSpan {
     int64_t played;
 };
 
+struct SessionExecution {
+    core::BackendConfig backend;
+    ProjectionStats projections;
+    static constexpr int64_t capacity = 4096;
+    static constexpr int64_t prime_frames = 76;
+    static constexpr int64_t lag_frames = 1;
+};
+
+struct FrameObservation {
+    const PerceptionFrame & perception;
+    int32_t input_token;
+    bool consumed;
+    const FusionResult & fusion;
+    SessionExecution execution;
+};
+
+struct AudioObservation {
+    const TurnKey & turn;
+    int64_t frame;          // Last fusion slot, including lag at zero.
+    int64_t start_sample;   // Reply-relative, before playback cuts.
+    const runtime::AudioBuffer & audio;
+    bool finished;
+};
+
+// Synchronous local diagnostics only. Views expire on return; callbacks must
+// not reenter the session. An exception aborts the execution like a stage fault.
+struct SessionObserver {
+    std::function<void(int64_t epoch, const SessionExecution &)> started;
+    std::function<void(const FrameObservation &)> frame;
+    std::function<void(const TurnKey &, uint64_t seed)> begin_reply;
+    std::function<void(const TurnKey &, std::string_view delta, bool end)> speech_text;
+    std::function<void(const AudioObservation &)> audio;
+};
+
 // chat::Session is final and its playback methods do not notify the PCM
 // source. Expose only controls that also update the model's reply state.
 class Conversation {
@@ -43,6 +78,8 @@ public:
 class Session : public runtime::IStreamingVoiceTaskSession,
                 public chat::IDuplexControl, public chat::IDuplexToolResults {
 public:
+    // Set between streams. Pass {} to detach.
+    virtual void set_observer(SessionObserver observer) = 0;
     virtual Conversation & conversation() = 0;
     virtual TurnKey current_turn() const = 0;
     // Oldest first. Acknowledge complete spans before a cursor in a later one.
@@ -70,6 +107,7 @@ std::function<void()> pin_members(const std::vector<std::filesystem::path> & pat
 struct Stages {
     virtual ~Stages() = default;
     virtual Turns::Clock::time_point now() const { return Turns::Clock::now(); }
+    virtual SessionExecution execution() const = 0;
     virtual void reset() = 0;
     virtual std::vector<PerceptionFrame> push(const runtime::AudioChunk &) = 0;
     virtual std::vector<PerceptionFrame> finish() = 0;

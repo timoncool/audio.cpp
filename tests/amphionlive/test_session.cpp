@@ -85,6 +85,10 @@ struct Tiny : amph::detail::Stages {
     explicit Tiny(Trace & t) : trace(t) { ++trace.live; }
     ~Tiny() override { --trace.live; }
 
+    amph::SessionExecution execution() const override {
+        return {core::BackendConfig{core::BackendType::Cpu, 0, 1}, {}};
+    }
+
     void reset() override {
         trace.states.clear();
         trace.previous.clear();
@@ -476,6 +480,18 @@ void final_prime_cancellation() {
     require(t.states.size() == 2, "restart inherited cancelled prime");
     rejects<runtime::TaskCancelled>([&] { s->finish_stream(); }, "cancelled encoder flush succeeded");
     require(!t.live && t.ends == 1 && !s->conversation().duplex_active(), "cancelled flush retained execution");
+
+    struct ShortPrime final : Tiny {
+        using Tiny::Tiny;
+        std::vector<amph::PerceptionFrame> push(const runtime::AudioChunk & chunk) override {
+            auto pair = Tiny::push(chunk);
+            if (chunk.start_sample == 74 * hop) --pair.at(1).valid_samples;
+            return pair;
+        }
+    };
+    auto incomplete = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<ShortPrime>(t); });
+    rejects<std::runtime_error>([&] { incomplete->start_stream({}); }, "short final prime frame accepted");
+    require(!t.live && t.states.empty(), "incomplete prime reached fusion or leaked its encoder");
 }
 
 void tool_protocol_limits() {
@@ -664,11 +680,25 @@ void fusion_protocol() {
     Trace t;
     int delay = 0;
     auto s = amph::detail::bind_session(bundle, [&] { return std::make_unique<Fused>(t, fusion, delay); });
+    size_t observed = 0;
+    amph::SessionObserver probe;
+    probe.frame = [&](const amph::FrameObservation & view) {
+        const auto & result = view.fusion;
+        require(result.frame == static_cast<int64_t>(observed) &&
+                result.logits.size() == 248320 && result.logits.at(script.at(observed)) == 1.f &&
+                result.window == Row{0.f, 0.f} && result.control == std::array<float, 5>{} &&
+                result.yield_logit == -1.f && std::abs(result.yield_probability - .26894142f) < 1.e-6f,
+                "probe lost fusion window, raw logits, control or yield before token filtering");
+        ++observed;
+    };
+    s->set_observer(std::move(probe));
     s->start_stream({});
     auto closed = s->process_audio_chunk(blocks(0, {0}));
     require(!closed.partial_text && !closed.audio_output && embedded.empty(), "closed fusion spoke ordinary logits");
     s->process_audio_chunk(blocks(1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
     auto result = s->finish_stream();
+    require(observed == script.size(), "missing fusion observations");
+    s->set_observer({});
     require(embedded == std::vector<int32_t>{Tokens::im_start, 1, Tokens::im_end, Tokens::im_start, 2, Tokens::im_end}
             && result.text_output && result.text_output->text == "ab" && result.audio_output &&
             result.audio_output->samples == Row{.25f, .25f, .125f, .75f, .75f, .125f},
@@ -990,6 +1020,14 @@ void encoder_prime() {
     int64_t received = 0;
     amph::detail::PerceptionStream stream(model, weights, context);
     auto s = amph::detail::bind_session(test_bundle(), [&] { return std::make_unique<Hearing>(t, stream, received); });
+    std::vector<float> observed;
+    amph::SessionObserver probe;
+    probe.started = [&](int64_t, const amph::SessionExecution &) { observed.clear(); };
+    probe.frame = [&](const amph::FrameObservation & view) {
+        require(view.perception.hidden.size() == 1024, "probe did not receive the raw encoder tensor");
+        observed.push_back(view.perception.hidden.at(4));
+    };
+    s->set_observer(std::move(probe));
     asr::NemotronFastConformerEncoderRuntime offline(model, weights, context, 128 * 1024 * 1024);
     asr::NemotronFrontend frontend(model);
     auto compare_source = [&](float impulse) {
@@ -1013,7 +1051,7 @@ void encoder_prime() {
                     "old PCM tail or extra lag shifted incremental encoder output");
         }
         s->finish_stream();
-        require(t.states.size() == 4, "prime exposed private frames");
+        require(t.states.size() == 4 && observed == t.states, "probe and fusion saw different primed frames");
         for (size_t i = 0; i < t.states.size(); ++i)
             require(std::abs(t.states[i] + 40 - reference.values.at(2 * (76 + i))) < .005f,
                     "offline and primed encoder differ after start or source change");
@@ -1187,6 +1225,75 @@ void clocks() {
     require(t.states == std::vector<float>{78, 79}, "reset leaked previous source");
     auto quiet = s->finish_stream();
     require(quiet.audio_output && quiet.audio_output->samples.empty() && t.ends == 4, "silence drain");
+}
+
+void session_observer() {
+    Trace t;
+    auto s = session(t);
+    int64_t epoch = 0;
+    std::vector<float> states, samples;
+    std::vector<int32_t> tokens;
+    std::vector<int64_t> offsets;
+    std::string text;
+    int replies = 0, endings = 0, tails = 0;
+    amph::SessionObserver probe;
+    probe.started = [&](int64_t id, const amph::SessionExecution & execution) {
+        require(id > 0 && !epoch && execution.backend.type == core::BackendType::Cpu &&
+                !execution.projections.kernel && !execution.projections.launches &&
+                execution.prime_frames == 76 && execution.lag_frames == 1 && execution.capacity == 4096,
+                "probe reported wrong backend or clocks");
+        epoch = id;
+    };
+    probe.frame = [&](const amph::FrameObservation & view) {
+        const auto frame = static_cast<int64_t>(states.size());
+        require(epoch && view.perception.start_sample == frame * hop && view.perception.valid_samples == hop &&
+                view.fusion.frame == frame && view.fusion.user_frame == frame - 1 && !view.consumed,
+                "private prime escaped or lag moved in probe");
+        states.push_back(view.perception.hidden.at(0));
+        tokens.push_back(view.input_token);
+    };
+    probe.begin_reply = [&](const amph::TurnKey & turn, uint64_t seed) {
+        require(turn.epoch == epoch && turn.reply_id == "r1" && seed == 1, "probe lost Talker seed or key");
+        ++replies;
+    };
+    probe.speech_text = [&](const amph::TurnKey & turn, std::string_view delta, bool end) {
+        require(turn.epoch == epoch && !endings && states.size() == 4, "wrong Talker delay or text after end");
+        text += delta;
+        if (end) ++endings;
+    };
+    probe.audio = [&](const amph::AudioObservation & view) {
+        require(view.turn.epoch == epoch && view.turn.reply_id == "r1" && view.frame == 3 &&
+                view.audio.sample_rate == 48000 && !tails, "wrong speech clock or audio after flush");
+        offsets.push_back(view.start_sample);
+        samples.insert(samples.end(), view.audio.samples.begin(), view.audio.samples.end());
+        if (view.finished) ++tails;
+    };
+    s->set_observer(std::move(probe));
+    s->start_stream({});
+    rejects<runtime::InvalidRequestError>([&] { s->set_observer({}); }, "probe replaced during execution");
+    s->process_audio_chunk(blocks(0, {0, .25f, .75f}));
+    const auto result = s->finish_stream();
+    require(states == std::vector<float>{78, 79, 80.25f, 82} &&
+            tokens == std::vector<int32_t>{Tokens::pad, Tokens::pad, Tokens::pad, 1},
+            "observed states or actual decoder inputs changed");
+    require(replies == 1 && endings == 1 && tails == 1 && text == "ab" &&
+            offsets == std::vector<int64_t>{0, 2, 4} &&
+            samples == std::vector<float>{.25f, .25f, .75f, .75f, .125f} &&
+            result.audio_output && result.audio_output->samples == samples && !t.live,
+            "probe changed output or missed a delayed patch or tail");
+
+    amph::SessionObserver failing;
+    failing.frame = [](const amph::FrameObservation &) { throw std::bad_alloc(); };
+    s->set_observer(std::move(failing));
+    s->start_stream({});
+    rejects<std::bad_alloc>([&] { s->process_audio_chunk(blocks(0, {1})); }, "probe OOM swallowed");
+    require(!t.live && !s->conversation().duplex_active(), "observer failure retained stream");
+    s->set_observer({});
+    s->start_stream({});
+    s->process_audio_chunk(blocks(0, {.75f}));
+    const auto next = s->finish_stream();
+    require(next.audio_output && next.audio_output->samples == std::vector<float>{.75f, .75f, .125f} &&
+            !t.live, "observer failure contaminated next session");
 }
 
 void empty_chunk_cancel() {
@@ -2023,6 +2130,8 @@ int main() {
         std::cout << "passed: encoder_prime\n";
         clocks();
         std::cout << "passed: clocks\n";
+        session_observer();
+        std::cout << "passed: session_observer\n";
         empty_chunk_cancel();
         std::cout << "passed: empty_chunk_cancel\n";
         disconnect_cleanup();
