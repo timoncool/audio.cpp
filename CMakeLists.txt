@@ -631,6 +631,9 @@ add_library(engine_core OBJECT
     src/framework/text/chinese_normalization.cpp
     src/framework/text/chinese_variant.cpp
     src/framework/text/pronunciation/japanese_kanji.cpp
+    src/framework/text/pronunciation/japanese.cpp
+    src/framework/text/pronunciation/lexicon.cpp
+    src/framework/text/pronunciation/phoneme_alignment.cpp
     src/framework/text/pronunciation/jieba_segmenter.cpp
     src/framework/text/pronunciation/mandarin_pinyin.cpp
     src/framework/text/pronunciation/mecab_reader.cpp
@@ -638,6 +641,7 @@ add_library(engine_core OBJECT
     src/framework/text/transliteration/japanese_kana.cpp
     src/framework/text/transliteration/korean_hangul.cpp
     src/framework/text/chunking.cpp
+    src/framework/text/word_segmentation.cpp
     src/framework/text/codepoints.cpp
     src/framework/text/language.cpp
     src/framework/text/markup_tags.cpp
@@ -703,7 +707,7 @@ add_library(engine_core OBJECT
     src/framework/modules/speech_encoders/whisper_embedding.cpp
     src/framework/modules/speech_decoders/ming_flow_runtime.cpp
     src/framework/modules/speech_encoders/whisper_frontend.cpp
-    src/framework/modules/speaker_encoders/campplus_encoder.cpp
+    src/framework/modules/speaker_encoders/campplus_encoder_runtime.cpp
     src/framework/modules/speech_encoders/s3_tokenizer_runtime.cpp
     src/framework/codecs/nemo_nano_codec_runtime.cpp
     src/framework/modules/pitch_extractors/rmvpe_pitch_extractor.cpp
@@ -715,7 +719,7 @@ add_library(engine_core OBJECT
     src/framework/modules/speech_encoders/wavlm_encoder.cpp
     src/framework/modules/speech_encoders/sanm.cpp
     src/framework/modules/optimizations/fast_conv_modules.cpp
-    src/framework/modules/optimizations/conv1d_direct.cpp
+    src/framework/modules/conv1d_direct.cpp
     src/framework/modules/optimizations/fast_projection_modules.cpp
     src/framework/modules/recurrent_modules.cpp
     src/framework/modules/streaming_conv_modules.cpp
@@ -746,6 +750,7 @@ add_library(engine_core OBJECT
     src/framework/modules/attention/cross_attention.cpp
     src/framework/modules/transformers/transformer_blocks.cpp
     src/framework/modules/conditioning_modules.cpp
+    src/framework/modules/speech_encoders/conformer_encoder_runtime.cpp
     src/framework/modules/conformer_modules.cpp
     src/framework/modules/ebranchformer_modules.cpp
     src/framework/sampling/device_denoiser_runtime.cpp
@@ -1467,6 +1472,21 @@ if (MSVC)
     target_compile_options(engine_model_chotu_tts PRIVATE /utf-8)
 endif()
 
+audiocpp_add_model(mesm_tts
+    SOURCES
+        src/community_models/mesm_tts/assets.cpp
+        src/community_models/mesm_tts/frontend.cpp
+        src/community_models/mesm_tts/text_side.cpp
+        src/community_models/mesm_tts/decoder.cpp
+        src/community_models/mesm_tts/weights.cpp
+        src/community_models/mesm_tts/vocoder.cpp
+        src/community_models/mesm_tts/session.cpp
+    INCLUDES
+        engine/community_models/mesm_tts/session.h
+    LOADERS
+        engine::community_models::mesm_tts::make_mesm_tts_loader
+)
+
 audiocpp_add_model(tiny_voca
     SOURCES
         src/community_models/tiny_voca/assets.cpp
@@ -2014,6 +2034,27 @@ audiocpp_add_model(moss_voicegen
         moss
 )
 
+# The encoder kernels repeat the separate roundings of the ggml nodes they replace.
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # clang-cl ignores the option without the prefix.
+    set_source_files_properties(src/community_models/tinyasr/encoder_kernels.cpp
+        PROPERTIES COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/clang:>-ffp-contract=off")
+endif()
+audiocpp_add_model(tinyasr
+    SOURCES
+        src/community_models/tinyasr/assets.cpp
+        src/community_models/tinyasr/decoder.cpp
+        src/community_models/tinyasr/encoder.cpp
+        src/community_models/tinyasr/encoder_kernels.cpp
+        src/community_models/tinyasr/segmentation.cpp
+        src/community_models/tinyasr/session.cpp
+        src/community_models/tinyasr/text.cpp
+    INCLUDES
+        engine/community_models/tinyasr/session.h
+    LOADERS
+        engine::community_models::tinyasr::make_tinyasr_loader
+)
+
 audiocpp_add_model(beat_this
     SOURCES
         src/community_models/beat_this/network.cpp
@@ -2454,7 +2495,6 @@ audiocpp_add_model(confucius4_tts
         src/models/confucius4_tts/s2a.cpp
         src/models/confucius4_tts/semantic_encoder.cpp
         src/models/confucius4_tts/session.cpp
-        src/models/confucius4_tts/style_encoder.cpp
         src/models/confucius4_tts/t2s.cpp
         src/models/confucius4_tts/tokenizer_text.cpp
         src/models/confucius4_tts/vocoder.cpp
@@ -2666,7 +2706,6 @@ audiocpp_add_model(index_tts2
         src/models/index_tts2/semantic_codec.cpp
         src/models/index_tts2/semantic_encoder.cpp
         src/models/index_tts2/session.cpp
-        src/models/index_tts2/style_encoder.cpp
         src/models/index_tts2/tokenizer_text.cpp
         src/models/index_tts2/vocoder.cpp
     INCLUDES
@@ -2695,7 +2734,6 @@ audiocpp_add_model(nemotron_asr
 audiocpp_add_model(gigaam_asr
     SOURCES
         src/models/gigaam_asr/assets.cpp
-        src/models/gigaam_asr/conformer.cpp
         src/models/gigaam_asr/frontend.cpp
         src/models/gigaam_asr/weights.cpp
         src/models/gigaam_asr/runtime.cpp
@@ -3304,7 +3342,6 @@ audiocpp_add_model(rvc
 audiocpp_add_model(chatterbox
     SOURCES
         src/models/chatterbox/assets.cpp
-        src/models/chatterbox/campplus_encoder_impl.cpp
         src/models/chatterbox/audio_features.cpp
         src/models/chatterbox/audio_processing.cpp
         src/models/chatterbox/component_weights.cpp
@@ -3392,6 +3429,18 @@ audiocpp_add_model(soulx_singer
         src/models/soulx_singer/routing.cpp
     INCLUDES engine/models/soulx_singer/session.h
     LOADERS engine::models::soulx_singer::make_soulx_singer_loader
+)
+
+audiocpp_add_model(musicgen
+    SOURCES
+        src/community_models/musicgen/assets.cpp
+        src/community_models/musicgen/codec.cpp
+        src/community_models/musicgen/pipeline.cpp
+        src/community_models/musicgen/session.cpp
+    INCLUDES
+        engine/community_models/musicgen/pipeline.h
+    LOADERS
+        engine::community_models::musicgen::make_musicgen_loader
 )
 
 audiocpp_add_model(soprano_tts

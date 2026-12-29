@@ -4,10 +4,10 @@ Auto-generated from `model_specs/*.json`.
 
 ## Contents
 
-- [Text-to-speech](#text-to-speech) (73)
+- [Text-to-speech](#text-to-speech) (74)
 - [Voice cloning](#voice-cloning) (49)
 - [Singing voice conversion](#singing-voice-conversion) (3)
-- [Speech recognition (ASR)](#speech-recognition-asr) (45)
+- [Speech recognition (ASR)](#speech-recognition-asr) (46)
 - [Diarization](#diarization) (3)
 - [Forced alignment](#forced-alignment) (4)
 - [Voice activity detection (VAD)](#voice-activity-detection-vad) (3)
@@ -15,7 +15,7 @@ Auto-generated from `model_specs/*.json`.
 - [Turn detection](#turn-detection) (2)
 - [Speech-to-speech](#speech-to-speech) (18)
 - [Voice conversion](#voice-conversion) (8)
-- [Music generation](#music-generation) (15)
+- [Music generation](#music-generation) (16)
 - [Sound effects](#sound-effects) (9)
 - [Sound design](#sound-design) (11)
 - [Source separation](#source-separation) (9)
@@ -672,10 +672,9 @@ Zyphra ZONOS3-Small: a 61B-parameter speech and text model (48 GDN/attention lay
 Resemble AI's distilled 350M Chatterbox Turbo: GPT2 T3 backbone, GPT2 BPE tokenizer, and a 2-step meanflow S3Gen decoder for fast English TTS with a built-in voice.
 
 <details>
-<summary>2 packages</summary>
+<summary>1 package</summary>
 
 - **Chatterbox Turbo Q8_0 GGUF** **(default)**: [`Chatterbox-Turbo-GGUF/chatterbox-turbo-q8_0.gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Chatterbox-Turbo-GGUF/chatterbox-turbo-q8_0.gguf)
-- **Chatterbox Turbo F16 GGUF**: [`Chatterbox-Turbo-GGUF/chatterbox-turbo-f16.gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Chatterbox-Turbo-GGUF/chatterbox-turbo-f16.gguf)
 
 </details>
 
@@ -924,6 +923,12 @@ Multilingual autoregressive speech synthesis and reference-audio voice cloning w
 - **M5-TTS 50M CustomVoice Q8_0**: [`M5-TTS-GGUF/m5-tts-50m-customvoice-q8_0.gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/M5-TTS-GGUF/m5-tts-50m-customvoice-q8_0.gguf)
 
 </details>
+
+### mesm-tts (`mesm_tts`) - experimental
+
+mesm-tts: tiny English TTS voices distilled from Kokoro-82M (the Heart variants v2f / v2f_lite / v2g) and gradium/phonon-31m-en (the nine Phonon voices), each packaged as a standalone GGUF. See docs/models/mesm_tts.md.
+
+No downloadable packages in the spec.
 
 ### Ming 3.0 Audio Tiny (`ming3_audio`) - experimental
 
@@ -2317,6 +2322,12 @@ Experimental community port of the Nemotron-H speech language model for offline 
 
 </details>
 
+### TinyASR (`tinyasr`) - experimental
+
+Offline speech recognition with punctuation for 23 languages in 12 packs of 1 to 4 languages each: a 63M-parameter Zipformer2 encoder with a transducer and Silero VAD segmentation.
+
+No downloadable packages in the spec.
+
 ### Whistle ASR (`whistle_asr`) - experimental
 
 Whistle offline speech recognition with FP32 GGUF weights, a GGML encoder and a host decoder.
@@ -2608,11 +2619,9 @@ Causal universal speech enhancement with selectable exit layer and lookahead.
 Sample-rate-independent speech restoration with bidirectional Mamba.
 
 <details>
-<summary>3 packages</summary>
+<summary>1 package</summary>
 
 - **RE-USE F32 GGUF** **(default)**: [`reuse-f32.gguf`](https://huggingface.co/audio-cpp/RE-USE-GGUF/resolve/main/reuse-f32.gguf)
-- **RE-USE F16 GGUF**: [`reuse-f16.gguf`](https://huggingface.co/audio-cpp/RE-USE-GGUF/resolve/main/reuse-f16.gguf)
-- **RE-USE Q8_0 GGUF**: [`reuse-q8_0.gguf`](https://huggingface.co/audio-cpp/RE-USE-GGUF/resolve/main/reuse-q8_0.gguf)
 
 </details>
 
@@ -3077,6 +3086,12 @@ Generate cover songs from reference audio or melody/chord MIDI with new lyrics a
 - **MuLaCover F16 GGUF**: [`MuLaCover-GGUF/mulacover-f16.gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/MuLaCover-GGUF/mulacover-f16.gguf)
 
 </details>
+
+### MusicGen Small (`musicgen`) - experimental
+
+Meta MusicGen Small (0.4B) text-to-music generation: a T5-conditioned autoregressive transformer over 32 kHz EnCodec codes with a four-codebook delay pattern and classifier-free guidance.
+
+No downloadable packages in the spec.
 
 ## Sound effects
 

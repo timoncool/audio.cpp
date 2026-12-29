@@ -2,7 +2,7 @@
 
 #include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/io/sha256.h"
-#include "engine/framework/modules/speaker_encoders/campplus_encoder.h"
+#include "engine/framework/modules/speaker_encoders/campplus_encoder_runtime.h"
 #include "engine/framework/text/codepoints.h"
 #include "engine/framework/text/text_normalization.h"
 #include "engine/models/dots_tts/audio_vae.h"
@@ -551,11 +551,10 @@ struct Talker::Impl {
         {
             modules::CampplusEncoderConfig speaker;
             speaker.embedding_size = c.campplus_embedding_size;
-            speaker.tensor_prefix = "model";
             speaker.stats_variance_floor = 1.0e-2F;
-            speaker.weight_storage_type = Storage::Native;
-            auto encoder = modules::CampplusEncoderComponent::load_from_tensor_source(
-                weights->speaker_encoder_weights, backend, speaker);
+            core::ExecutionContext execution(backend);
+            modules::CampplusEncoderRuntime encoder(*weights->speaker_encoder_weights, execution,
+                speaker, modules::CampplusEncoderOptions{Storage::Native, "model"});
             const auto & bank = reference.speaker_fbank;
             xvector = encoder.embed_from_features(bank.values, bank.frames, bank.dims).embedding;
             for (auto & value : xvector) value *= dots::DotsGenerationOptions{}.speaker_scale;

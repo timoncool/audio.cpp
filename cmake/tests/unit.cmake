@@ -33,6 +33,13 @@ if (beat_this IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(beat_this_processing_test tests/beat_this/processing.cpp)
 endif()
 
+# TinyASR input checks, text cleanup, segmentation and decoder searches
+if (tinyasr IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(tinyasr_processing_test tests/tinyasr/processing.cpp)
+    # A search that does not end is one of the failures checked there.
+    set_tests_properties(tinyasr_processing_test PROPERTIES TIMEOUT 60)
+endif()
+
 # cancellation state
 add_engine_test(cancel_state_test tests/unittests/test_cancel_state.cpp)
 
@@ -107,6 +114,12 @@ if (ENGINE_ENABLE_METAL)
     set_tests_properties(col2im_channel_fast_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# metal_q8_pair_matvec (Metal only): opt-in Q8_0 two-row matvec lowering
+if (ENGINE_ENABLE_METAL)
+    add_engine_test(metal_q8_pair_matvec_test tests/unittests/test_metal_q8_pair_matvec.cpp)
+    set_tests_properties(metal_q8_pair_matvec_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # convnext_modules
 add_engine_test(convnext_modules_test
     tests/unittests/test_convnext_modules.cpp
@@ -154,6 +167,16 @@ add_engine_test(discrete_sampling_test tests/unittests/test_discrete_sampling.cp
 
 # decoder_write_only_cache
 add_engine_test(decoder_write_only_cache_test tests/unittests/test_decoder_write_only_cache.cpp)
+
+# snake1d_metal: Snake1dModule numerical/dispatch parity and Metal GGML_OP_SNAKE_1D kernel
+add_engine_test(snake1d_metal_test tests/unittests/test_snake1d_metal.cpp)
+if (ENGINE_ENABLE_METAL)
+    target_compile_definitions(snake1d_metal_test PRIVATE ENGINE_TEST_EXPECT_METAL=1)
+    set_tests_properties(snake1d_metal_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# semantic_dac_vae_runtime: toggle topology, parity, and graph allocation diagnostics
+add_engine_test(semantic_dac_vae_runtime_test tests/unittests/test_semantic_dac_vae_runtime.cpp)
 
 # device_denoiser_runtime
 add_engine_test(device_denoiser_runtime_test
@@ -214,6 +237,10 @@ add_engine_test(hf_tokenizer_vocab_bounds_test tests/unittests/test_hf_tokenizer
 # hf_unigram_tokenizer
 add_engine_test(hf_unigram_tokenizer_test tests/unittests/test_hf_unigram_tokenizer.cpp)
 
+if (higgs_audio_stt IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(higgs_audio_stt_attention_mask_test tests/higgs_audio_stt/attention_mask.cpp)
+endif()
+
 # Duration and Torch noise parity (Irodori-TTS)
 if (irodori_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(irodori_duration_noise_test tests/irodori_tts/test_duration_noise.cpp)
@@ -234,6 +261,11 @@ add_engine_test(mel_spectrogram_frontend_test tests/unittests/test_mel_spectrogr
 # midi_file
 add_engine_test(midi_file_test tests/unittests/test_midi_file.cpp)
 
+# musicgen delay pattern, sinusoidal positions and sampling (header-only components)
+if (musicgen IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(musicgen_pattern_test tests/musicgen/test_pattern.cpp)
+endif()
+
 # Framework model-family routing contracts
 add_engine_test(model_routing_test
     tests/unittests/test_model_routing.cpp
@@ -243,6 +275,11 @@ add_engine_test(model_routing_test
 add_engine_test(model_spec_system_test tests/unittests/test_model_spec_system.cpp)
 target_compile_definitions(model_spec_system_test
     PRIVATE AUDIOCPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+# Apple positional reads on synthetic GGUF expert banks
+if (APPLE)
+    add_engine_test(apple_expert_reader_test tests/unittests/test_apple_expert_reader.cpp)
+endif()
 
 # moe_engine
 add_engine_test(moe_engine_test tests/unittests/test_moe_engine.cpp --log)

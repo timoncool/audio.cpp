@@ -65,18 +65,18 @@ Match activation layout, masks, projection precision, activation function and ro
 | `FeedForwardConfig` | `hidden_size`, `intermediate_size`, `use_bias`, `activation`, `gelu_approximation` | `projection_precision`, `precision_policy` |
 | `GatedFeedForwardConfig` | Dimensions, `activation`, `packed_gate_first`, bias | `fused_swiglu`, projection precision, `round_projections/activation/product/output` |
 | `ScaledDotProductAttentionConfig` | `head_dim`, `causality`, optional `scale` | `lowering`, `precision` |
-| `Conv1dConfig` | Channels, `kernel_size`, `stride`, `padding`, `dilation`, bias | `bf16_compute`, `per_tap` |
+| `Conv1dConfig` | Channels, `kernel_size`, `stride`, `padding`, `dilation`, bias | `bf16_compute`, `impl` |
 | `Conv2dConfig` | Channels, per-axis kernel/stride/padding/dilation | `impl`, cuDNN/Metal lowering flags |
 
 SDPA's default `scale` is `1/sqrt(head_dim)`. For zero-padded head widths, set `head_dim` to the physical tensor width and supply the original mathematical scale explicitly. The optional tensor `score_scale` argument is supported by explicit lowering and preserves tensor arithmetic. `Flash` and `FlashPreserveViews` are separate lowerings; their name does not imply equal cost on all devices.
 
-`Conv1dModule` and `ConvTranspose1dModule` accept `Conv1dLayout::ChannelsLast` as the fourth argument to `build()` for [batch, frames, channels] input and output. The default is [batch, channels, frames]. Weight layouts stay the same. For pre-padded, stride-one convolutions, `Conv1dConfig::per_tap` lets consecutive layers keep channels contiguous. Eligible transposed convolutions consume channels-last input directly in the COL2IM path.
+`Conv1dModule` and `ConvTranspose1dModule` accept `Conv1dLayout::ChannelsLast` as the fourth argument to `build()` for [batch, frames, channels] input and output. The default is [batch, channels, frames]. Weight layouts stay the same. For pre-padded, stride-one convolutions, setting `Conv1dConfig::impl` to `Conv1dImpl::PerTap` lets consecutive layers keep channels contiguous. Eligible transposed convolutions consume channels-last input directly in the COL2IM path.
 
 `PointwiseConv1dConfig` defaults to convolution and channels-first activations. Select `PointwiseConv1dImpl::Linear` for a per-frame projection with [out, in] or [out, in, 1] weights. This replaces the former `quant` flag. The caller selects execution independently of weight precision. Set `layout` to `Conv1dLayout::ChannelsLast` when the preceding layer already produces [batch, frames, channels] to avoid transposing around the projection.
 
 `Conv2dLayout::ChannelsLast` means BHWC activation layout; it does not change the weight layout. `Conv2dImpl::ChannelFast` chooses an alternative implementation for that layout where supported. An activation layout and a kernel-lowering choice are separate decisions.
 
-CPU-only direct convolution: [`conv1d_direct`](../../include/engine/framework/modules/optimizations/conv1d_direct.h) is a
+CPU-only direct convolution: [`conv1d_direct`](../../include/engine/framework/modules/conv1d_direct.h) is a
 ggml custom op for F32 Conv1d / ConvTranspose1d with narrow channels (HiFi-GAN style vocoders) that skips im2col: register
 tiles of 8 output channels × 48 samples, a streaming left state, zero padding and a leaky ReLU read while gathering a
 tile, bias, a post-activation and a residual add fused into the store, ConvTranspose1d in polyphase form, weights packed
@@ -87,8 +87,28 @@ spec (`gigaedge_tts.conv1d_direct`: `auto|off|scalar|avx2|avx512`), parses it wi
 resolves it against the session's backend with `conv1d_direct::select(policy, backend_type)`. `auto` gives AVX-512F or
 AVX2+FMA (checked at run time) on a CPU session and `Isa::Off` on every other backend or CPU, where the model keeps its
 `ggml_conv_1d` graph; a forced kernel on a non-CPU session, or one the CPU lacks, throws. The resolved kernel goes into
-every `Params::isa` and `gate_tanh_sigmoid` call. `conv1d_direct_test` compares each supported kernel with the ggml
+the module’s `direct_config.isa` and any `gate_tanh_sigmoid` calls. `conv1d_direct_test` compares each supported kernel with the ggml
 graph and checks the selection.
+
+For stride-one F32 convolution, set `Conv1dConfig::impl` to `Conv1dImpl::Direct` and `direct_config.isa` to the
+resolved CPU kernel when enabled. Bind with `binding::conv1d_from_f32` and supply the bias separately.
+The graph owns the kernel parameters. Direct convolution supports additional left and right zero padding
+and can batch unpadded pointwise projections.
+
+For a single channels-first sequence, `Conv1dModule::build_with_history(ctx, input, weights, history, residual)`
+accepts optional history and residual tensors. The model retains activated input frames and selects
+the history for each chunk. The module reads history without modifying it. A configured input
+LeakyReLU applies only to fresh frames. Output activation precedes residual addition.
+
+For CPU upsampling, select `ConvTranspose1dImpl::Direct`, bind with
+`binding::conv_transpose1d_from_f32` and supply the bias separately. Use the same resolved ISA
+and stride for binding and graph construction. When the stride does not divide the kernel’s lane
+width, the framework interleaves output phases. This requires a kernel size divisible by the stride.
+
+Pass input history through `build_with_history(ctx, input, weights, history)`. Right padding counts input
+frames. Left and right crops count output samples beyond symmetric padding. For a causal kernel of
+size twice the stride, crop one stride on the right. When supplying one previous input frame,
+also crop one stride on the left. The module retains no state between calls.
 
 The HiFT vocoder ([`hift_vocoder`](../../include/engine/framework/modules/vocoders/hift_vocoder.h)) takes the policy in
 `HiftVocoderConfig::conv1d_direct` (default `Off`) and resolves it against its backend the same way: its stride-1

@@ -2,6 +2,27 @@
 # Included only when ENGINE_BUILD_MODEL_TESTS is enabled.
 
 include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
+# mesm-tts frontend checks run without a checkpoint or espeak-ng.
+add_engine_test(mesm_tts_frontend_test tests/unittests/test_mesm_tts_frontend.cpp)
+if (NOT mesm_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    target_sources(mesm_tts_frontend_test PRIVATE
+        src/community_models/mesm_tts/frontend.cpp
+        src/community_models/mesm_tts/assets.cpp)
+endif()
+
+# Manual parity checks require a GGUF and reference fixtures.
+foreach(component text_side decoder vocoder voice_decoder voice_vocoder)
+    add_engine_test_target(mesm_tts_${component}_parity tests/mesm_tts/${component}_parity.cpp)
+    if (NOT mesm_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+        string(REGEX REPLACE "^voice_" "" implementation "${component}")
+        target_sources(mesm_tts_${component}_parity PRIVATE
+            src/community_models/mesm_tts/assets.cpp
+            src/community_models/mesm_tts/${implementation}.cpp)
+        if (NOT implementation STREQUAL "vocoder")
+            target_sources(mesm_tts_${component}_parity PRIVATE src/community_models/mesm_tts/weights.cpp)
+        endif()
+    endif()
+endforeach()
 
 # Experimental native encoder/duration parity; no ONNX Runtime linkage.
 add_engine_test_target(chotu_encoder_parity tests/chotu_tts/encoder_parity.cpp)
@@ -186,6 +207,13 @@ endif()
 # beat_this
 if (beat_this IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(beat_this_probe tests/beat_this/probe.cpp)
+endif()
+
+# tinyasr
+if (tinyasr IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(tinyasr_encoder_test tests/tinyasr/encoder.cpp)
+    add_engine_test(tinyasr_encoder_kernels_test tests/tinyasr/encoder_kernels.cpp)
+    add_engine_test_target(tinyasr_probe tests/tinyasr/probe.cpp)
 endif()
 
 # campplus_shared_default_probe
@@ -1158,6 +1186,11 @@ target_include_directories(mms_text_processor_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/external/llama_tokenizer)
 add_engine_test(mms_wav2vec2_positional_conv_test tests/unittests/test_mms_wav2vec2_positional_conv.cpp)
 
+# musicgen (greedy parity probe; checkpoint-dependent, run manually with a GGUF)
+if (musicgen IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test_target(musicgen_parity_probe tests/musicgen/parity_probe.cpp)
+endif()
+
 # moonshine_asr
 if (ENGINE_ENABLE_NEON AND moonshine_asr IN_LIST AUDIOCPP_LINKED_MODELS)
     add_executable(moonshine_neon_decoder_test tests/unittests/test_moonshine_neon_decoder.cpp
@@ -1507,6 +1540,12 @@ endif()
 if (piper_tts IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test_target(piper_tts_codepoint_frontend_probe tests/text/codepoint_frontends.cpp)
     target_compile_definitions(piper_tts_codepoint_frontend_probe PRIVATE TEXT_CODEPOINT_MODEL_PIPER=1)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME piper_tts_conversion_test
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/piper_tts/test_conversion.py")
+        set_tests_properties(piper_tts_conversion_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 # pocket_tts

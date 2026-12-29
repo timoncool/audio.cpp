@@ -1,6 +1,7 @@
 #include "engine/framework/audio/dsp.h"
 #include "engine/framework/audio/probability_segmenter.h"
 #include "engine/framework/audio/resampling.h"
+#include "engine/framework/audio/waveform_ops.h"
 #include "engine/framework/debug/profiler.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -15,9 +17,26 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+void test_finite_samples() {
+    using engine::audio::validate_finite_samples;
+    validate_finite_samples({}, "decoder");
+    validate_finite_samples({-2.0F, 0.0F, 2.0F}, "decoder");
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float invalid : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+        try {
+            validate_finite_samples({0.0F, 0.5F, invalid}, "decoder");
+        } catch (const std::runtime_error & error) {
+            if (std::string(error.what()) != "decoder produced a non-finite audio sample at index 2") throw;
+            continue;
+        }
+        throw std::runtime_error("non-finite final sample accepted");
+    }
+}
 
 constexpr double kPi = 3.14159265358979323846264338327950288;
 
@@ -543,6 +562,71 @@ void test_probability_segments() {
             "minimum duration is inclusive");
 }
 
+// The per-frame loop that defines the result of the dense projection.
+void require_exact_mel(const engine::audio::AudioTensor & filterbank, const std::vector<float> & power,
+                       int64_t batch, int64_t frames, const std::string & label) {
+    using Accumulator = std::conditional_t<(std::numeric_limits<long double>::digits > 64), double, long double>;
+    const int64_t bands = filterbank.shape[0], bins = filterbank.shape[1];
+    const auto actual = engine::audio::MelFilterbank().compute_custom(power, batch, bins, frames, filterbank);
+    require_shape_equal(actual.shape, {batch, bands, frames}, label);
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t m = 0; m < bands; ++m) {
+            for (int64_t t = 0; t < frames; ++t) {
+                Accumulator sum = 0.0;
+                for (int64_t f = 0; f < bins; ++f) {
+                    sum += static_cast<Accumulator>(filterbank.values[static_cast<size_t>(m * bins + f)]) *
+                           static_cast<Accumulator>(power[static_cast<size_t>((b * bins + f) * frames + t)]);
+                }
+                const float expected = static_cast<float>(sum);
+                const float value = actual.values[static_cast<size_t>((b * bands + m) * frames + t)];
+                require((std::isnan(value) && std::isnan(expected)) || std::memcmp(&value, &expected, sizeof(value)) == 0,
+                    label + " differs from the per-frame loop at band " + std::to_string(m) +
+                    " frame " + std::to_string(t) + " of " + std::to_string(frames));
+            }
+        }
+    }
+}
+
+void test_dense_mel_projection_is_exact() {
+    using namespace engine::audio;
+    constexpr int64_t bins = 33, bands = 7;
+    AudioTensor filterbank{std::vector<float>(static_cast<size_t>(bands * bins), 0.0f), {bands, bins}};
+    const auto weight = [&](int64_t band, int64_t bin) -> float & {
+        return filterbank.values[static_cast<size_t>(band * bins + bin)];
+    };
+    // Band 0 stays all zero.
+    weight(1, 0) = 0.7f;
+    weight(2, bins - 1) = 1.3f;
+    for (int64_t f = 0; f < bins; ++f) weight(3, f) = 0.01f * static_cast<float>(f + 1);
+    for (int64_t f = 5; f < 20; f += 3) weight(4, f) = 1.0f / static_cast<float>(f);
+    for (int64_t f = 8; f <= 12; ++f) weight(5, f) = f % 2 == 0 ? -0.37f : 0.91f;
+    for (int64_t f = 0; f < bins; f += bins - 1) weight(6, f) = 0.3f;
+    std::mt19937 rng(7);
+    for (const int64_t batch : {1, 3}) {
+        for (const int64_t frames : {1, 2, 255, 256, 257, 700}) {
+            std::vector<float> power(static_cast<size_t>(batch * bins * frames));
+            for (float & value : power) {
+                const auto mantissa = static_cast<float>(rng() >> 8);
+                value = std::ldexp(mantissa, static_cast<int>(rng() % 40) - 44);
+            }
+            require_exact_mel(filterbank, power, batch, frames, "finite mel");
+            // A zero weight turns an infinite bin into NaN.
+            power[rng() % power.size()] = std::numeric_limits<float>::infinity();
+            require_exact_mel(filterbank, power, batch, frames, "mel with an infinite bin");
+        }
+    }
+    // These sums depend on the order of the bins.
+    require_exact_mel({{1.0f, -1.0f, 1.0f}, {1, 3}}, {0x1p30f, 0x1p30f, 0x1p-35f}, 1, 1, "cancelling mel");
+
+    // compute() shares the projection with compute_custom().
+    const MelFilterbankConfig config{16000, 64, 8, 0.0f, 8000.0f, true};
+    std::vector<float> power(static_cast<size_t>(bins * 300));
+    for (float & value : power) value = static_cast<float>(rng() >> 8);
+    require(MelFilterbank().compute(power, 1, bins, 300, config).values ==
+            MelFilterbank().compute_custom(power, 1, bins, 300, MelFilterbank().build(config)).values,
+        "compute and compute_custom differ");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -550,11 +634,13 @@ int main(int argc, char ** argv) {
         engine::debug::configure_logging({true, std::nullopt});
         const auto start = std::chrono::steady_clock::now();
         test_dense_mel_projection();
+        test_dense_mel_projection_is_exact();
         if (argc > 1 && std::string(argv[1]) == "--mel-projection") {
             engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(start));
             std::cout << "audio_dsp_test: dense mel projection ok\n";
             return 0;
         }
+        test_finite_samples();
         test_probability_segments();
         test_log_mel_matches_reference_pipeline();
         test_hann_window_modes_and_cache();
