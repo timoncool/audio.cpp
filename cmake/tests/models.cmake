@@ -2,6 +2,58 @@
 # Included only when ENGINE_BUILD_MODEL_TESTS is enabled.
 
 include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
+
+# Offline parity probes; do not register a synthesis engine until the
+# complete native pipeline is available.
+set(MAT_TTS_V3_GGUF "" CACHE FILEPATH "Mat-TTS v3 GGUF for local parity tests")
+set(MAT_TTS_V3_WEIGHTS "" CACHE PATH "Original Mat-TTS v3 weights directory")
+set(MAT_TTS_V3_PACKAGE "" CACHE PATH "Native Mat-TTS package with RUAccent and CAM++")
+if (MAT_TTS_V3_PACKAGE AND MAT_TTS_ORT_INCLUDE)
+    add_executable(mat_tts_v3_clone_probe tests/mat_tts_v3/clone_probe.cpp
+        src/community_models/mat_tts_v3/frontend.cpp)
+    target_include_directories(mat_tts_v3_clone_probe PRIVATE include "${MAT_TTS_ORT_INCLUDE}")
+    target_link_libraries(mat_tts_v3_clone_probe PRIVATE engine_runtime ggml ${CMAKE_DL_LIBS})
+    if (MSVC)
+        target_compile_options(mat_tts_v3_clone_probe PRIVATE /utf-8)
+    endif()
+    add_test(NAME mat_tts_v3_clone_probe COMMAND mat_tts_v3_clone_probe "${MAT_TTS_V3_PACKAGE}")
+endif()
+if (MAT_TTS_V3_WEIGHTS OR MAT_TTS_V3_GGUF)
+    set(mat_model "${MAT_TTS_V3_WEIGHTS}")
+    if(NOT mat_model)
+        set(mat_model "${MAT_TTS_V3_GGUF}")
+    endif()
+    add_executable(mat_tts_v3_weights_probe tests/mat_tts_v3/weights_probe.cpp
+        src/community_models/mat_tts_v3/weights.cpp)
+    target_include_directories(mat_tts_v3_weights_probe PRIVATE include)
+    target_link_libraries(mat_tts_v3_weights_probe PRIVATE engine_runtime ggml)
+    add_test(NAME mat_tts_v3_weights_probe COMMAND mat_tts_v3_weights_probe "${mat_model}")
+    add_executable(mat_tts_v3_prosody_probe tests/mat_tts_v3/prosody_probe.cpp
+        src/community_models/mat_tts_v3/weights.cpp src/community_models/mat_tts_v3/prosody.cpp)
+    target_include_directories(mat_tts_v3_prosody_probe PRIVATE include)
+    target_link_libraries(mat_tts_v3_prosody_probe PRIVATE engine_runtime ggml)
+    add_test(NAME mat_tts_v3_prosody_probe COMMAND mat_tts_v3_prosody_probe "${mat_model}")
+    add_executable(mat_tts_v3_phonemes_probe tests/mat_tts_v3/phonemes_probe.cpp
+        src/community_models/mat_tts_v3/phonemes.cpp)
+    target_include_directories(mat_tts_v3_phonemes_probe PRIVATE include)
+    target_link_libraries(mat_tts_v3_phonemes_probe PRIVATE engine_runtime)
+    add_test(NAME mat_tts_v3_phonemes_probe COMMAND mat_tts_v3_phonemes_probe)
+    add_executable(mat_tts_v3_ncm_probe tests/mat_tts_v3/ncm_probe.cpp
+        src/community_models/mat_tts_v3/phonemes.cpp
+        src/community_models/mat_tts_v3/weights.cpp src/community_models/mat_tts_v3/prosody.cpp
+        src/community_models/mat_tts_v3/ncm.cpp src/community_models/mat_tts_v3/cfm.cpp)
+    target_include_directories(mat_tts_v3_ncm_probe PRIVATE include)
+    if(MSVC)
+        target_compile_options(mat_tts_v3_phonemes_probe PRIVATE /utf-8)
+        target_compile_options(mat_tts_v3_ncm_probe PRIVATE /utf-8)
+    endif()
+    target_link_libraries(mat_tts_v3_ncm_probe PRIVATE engine_runtime ggml)
+    add_test(NAME mat_tts_v3_ncm_probe COMMAND mat_tts_v3_ncm_probe "${mat_model}")
+    if(ENGINE_ENABLE_CUDA)
+        add_test(NAME mat_tts_v3_cuda_probe COMMAND mat_tts_v3_ncm_probe "${mat_model}" - - cuda 2)
+        set_tests_properties(mat_tts_v3_cuda_probe PROPERTIES LABELS "gpu;cuda")
+    endif()
+endif()
 # mesm-tts frontend checks run without a checkpoint or espeak-ng.
 add_engine_test(mesm_tts_frontend_test tests/unittests/test_mesm_tts_frontend.cpp)
 if (NOT mesm_tts IN_LIST AUDIOCPP_LINKED_MODELS)

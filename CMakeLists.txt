@@ -1549,6 +1549,25 @@ audiocpp_add_model(piper_tts
         engine::models::piper_tts::make_piper_tts_loader
 )
 
+set(MAT_TTS_ORT_INCLUDE "" CACHE PATH "ONNX Runtime C++ headers for Mat-TTS v3")
+if(MAT_TTS_ORT_INCLUDE)
+    audiocpp_add_model(mat_tts_v3
+        SOURCES
+            src/community_models/mat_tts_v3/session.cpp
+            src/community_models/mat_tts_v3/weights.cpp
+            src/community_models/mat_tts_v3/phonemes.cpp
+            src/community_models/mat_tts_v3/ncm.cpp
+            src/community_models/mat_tts_v3/prosody.cpp
+            src/community_models/mat_tts_v3/cfm.cpp
+            src/community_models/mat_tts_v3/frontend.cpp
+        INCLUDES engine/community_models/mat_tts_v3/session.h
+        LOADERS engine::mat_tts_v3::make_loader)
+    target_include_directories(engine_model_mat_tts_v3 PRIVATE "${MAT_TTS_ORT_INCLUDE}")
+    if(MSVC)
+        target_compile_options(engine_model_mat_tts_v3 PRIVATE /utf-8)
+    endif()
+endif()
+
 audiocpp_add_model(gigaedge_tts
     SOURCES
         src/community_models/gigaedge_tts/assets.cpp

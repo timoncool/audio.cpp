@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "family": "mat_tts_v3",
+  "display_name": "Mat-TTS v3",
+  "description": "Russian speech synthesis with original Mat-TTS v3 INT8 and Vocos weights.",
+  "category": "tts",
+  "status": "experimental",
+  "tasks": [
+    "tts",
+    "clone"
+  ],
+  "modes": [
+    "offline",
+    "streaming"
+  ],
+  "languages": [
+    "ru"
+  ],
+  "runtime": {
+    "tags": [
+      "stream"
+    ]
+  },
+  "capabilities": {
+    "tts": [
+      "built_in_voices"
+    ],
+    "clone": [
+      "speaker_reference"
+    ]
+  },
+  "options": {
+    "load": [],
+    "request": [
+      {
+        "name": "seed",
+        "type": "int",
+        "required": false,
+        "description": "Mat-TTS seed"
+      },
+      {
+        "name": "gender",
+        "type": "string",
+        "required": false,
+        "description": "Mat-TTS gender"
+      },
+      {
+        "name": "emotion",
+        "type": "string",
+        "required": false,
+        "description": "Mat-TTS emotion"
+      },
+      {
+        "name": "style",
+        "type": "string",
+        "required": false,
+        "description": "Mat-TTS style"
+      },
+      {
+        "name": "prev_text",
+        "type": "string",
+        "required": false,
+        "description": "Mat-TTS prev_text"
+      },
+      {
+        "name": "ref_mode",
+        "type": "string",
+        "required": false,
+        "description": "Mat-TTS ref_mode"
+      }
+    ],
+    "session": []
+  },
+  "dependencies": [],
+  "packages": [],
+  "ui": {"tags":["TTS"],"docs":[]},
+  "sources": [
+    {
+      "format": "safetensors",
+      "roots": {
+        "model": "."
+      },
+      "files": {
+        "config": "model:config.json",
+        "prior": "model:weights/voice_prior_gmm.npz"
+      },
+      "tensors": {
+        "weights": "model:weights/int8.safetensors",
+        "vocos": "model:weights/vocos_ru.safetensors"
+      }
+    }
+  ]
+}
