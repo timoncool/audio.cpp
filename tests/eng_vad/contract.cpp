@@ -127,6 +127,14 @@ void verify_loader() {
 
 void verify_speech(const char * path, const std::vector<float> & pcm) {
     check(std::filesystem::is_regular_file(path), "SPEECH_SILERO_GGUF must name a file");
+    ModelLoadRequest request_without_hint;
+    request_without_hint.model_path = path;
+    const auto loader = silero::make_silero_vad_loader();
+    check(loader->can_load(request_without_hint), "ASR VAD did not recognize a standalone Silero GGUF");
+    const auto inspection = loader->inspect(request_without_hint);
+    check(inspection.discovered_weights.size() == 1 &&
+          std::filesystem::equivalent(inspection.discovered_weights.front().path, path),
+          "ASR VAD did not claim the requested checkpoint");
     const auto weights = silero::load_silero_weights_cached(path);
     check(weights->speech_v62, "expected Speech Silero v6.2");
     SessionOptions options;

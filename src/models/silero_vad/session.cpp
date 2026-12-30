@@ -1,5 +1,6 @@
 #include "engine/models/silero_vad/session.h"
 
+#include "engine/framework/assets/gguf_metadata.h"
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
@@ -103,7 +104,12 @@ public:
             if (!request.family_hint.has_value() &&
                 engine::io::is_existing_file(request.model_path) &&
                 assets.checkpoint_path.filename() != "silero_vad_16k.safetensors") {
-                return false;
+                // Internal ASR VAD loads do not carry a family hint. Claim the exact
+                // Speech checkpoint before a packed-model loader guesses by suffix.
+                if (assets.checkpoint_path.extension() != ".gguf") return false;
+                const engine::assets::GgufMetadata metadata(assets.checkpoint_path);
+                return metadata.require_string("general.architecture") == "silero_vad" &&
+                       metadata.require_string("stt.variant") == "silero-vad-v6.2";
             }
             return true;
         } catch (...) {
@@ -120,7 +126,7 @@ public:
         inspection.model_root = assets.model_root;
         inspection.metadata.family = family();
         inspection.metadata.variant = "16k";
-        inspection.metadata.description = "Silero VAD loaded from safetensors weights.";
+        inspection.metadata.description = "Silero VAD loaded from safetensors or Speech v6.2 GGUF weights.";
         inspection.metadata.weight_candidates = {"silero_vad_16k.safetensors"};
         inspection.capabilities.supported_tasks = {
             {runtime::VoiceTaskKind::Vad, {runtime::RunMode::Offline, runtime::RunMode::Streaming}},
@@ -247,7 +253,7 @@ std::unique_ptr<SileroVADLoadedModel> load_silero_vad_model(const runtime::Model
     runtime::ModelMetadata metadata;
     metadata.family = "silero_vad";
     metadata.variant = "16k";
-    metadata.description = "Silero VAD loaded from safetensors weights.";
+    metadata.description = "Silero VAD loaded from safetensors or Speech v6.2 GGUF weights.";
     metadata.weight_candidates = {"silero_vad_16k.safetensors"};
     runtime::CapabilitySet capabilities;
     capabilities.supported_tasks = {
