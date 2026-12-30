@@ -1,5 +1,52 @@
 cmake_minimum_required(VERSION 3.20)
 
+# Ninja does not discover the VS toolset or SDK outside a developer shell.
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR STREQUAL "Ninja" AND ENGINE_BUILD_MODEL_TESTS
+   AND NOT CMAKE_TOOLCHAIN_FILE AND NOT DEFINED ENV{CMAKE_TOOLCHAIN_FILE}
+   AND (AUDIOCPP_DISCOVERED_MSVC OR (NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COMPILER))
+   AND NOT DEFINED ENV{CC} AND NOT DEFINED ENV{CXX} AND NOT DEFINED ENV{VCToolsInstallDir}
+   AND CMAKE_VERSION VERSION_GREATER_EQUAL 4.2)
+    find_program(audiocpp_host_compiler NAMES cl clang gcc NO_CACHE)
+    if(NOT audiocpp_host_compiler)
+        cmake_host_system_information(RESULT vs_root QUERY VS_18_DIR)
+        if(EXISTS "${vs_root}/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")
+            file(STRINGS "${vs_root}/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" vc_version LIMIT_COUNT 1)
+            set(vc_root "${vs_root}/VC/Tools/MSVC/${vc_version}")
+            cmake_host_system_information(RESULT kits_root QUERY WINDOWS_REGISTRY
+                "HKLM/SOFTWARE/Microsoft/Windows Kits/Installed Roots" VALUE KitsRoot10 VIEW 32)
+            file(TO_CMAKE_PATH "${kits_root}" kits_root)
+            file(GLOB sdk_versions RELATIVE "${kits_root}/Include" "${kits_root}/Include/10.*")
+            list(SORT sdk_versions COMPARE NATURAL ORDER DESCENDING)
+            foreach(sdk IN LISTS sdk_versions)
+                if(EXISTS "${kits_root}/Lib/${sdk}/um/x64/kernel32.lib" AND
+                   EXISTS "${kits_root}/Lib/${sdk}/ucrt/x64/ucrt.lib" AND
+                   EXISTS "${vc_root}/bin/Hostx64/x64/cl.exe")
+                    set(vc_bin "${vc_root}/bin/Hostx64/x64")
+                    set(sdk_bin "${kits_root}/bin/${sdk}/x64")
+                    foreach(lang IN ITEMS C CXX)
+                        if(NOT CMAKE_${lang}_COMPILER)
+                            set(CMAKE_${lang}_COMPILER "${vc_bin}/cl.exe" CACHE FILEPATH "MSVC ${lang} compiler" FORCE)
+                        endif()
+                    endforeach()
+                    set(AUDIOCPP_DISCOVERED_MSVC ON CACHE INTERNAL "MSVC discovered outside a developer shell")
+                    set(vc_headers "${vc_root}/include" "${kits_root}/Include/${sdk}/ucrt"
+                                   "${kits_root}/Include/${sdk}/shared" "${kits_root}/Include/${sdk}/um")
+                    set(vc_libraries "${vc_root}/lib/x64" "${kits_root}/Lib/${sdk}/ucrt/x64" "${kits_root}/Lib/${sdk}/um/x64")
+                    set(ENV{PATH} "${vc_bin};${sdk_bin};$ENV{PATH}")
+                    set(ENV{INCLUDE} "${vc_headers}")
+                    set(ENV{LIB} "${vc_libraries}")
+                    # Ninja builds run in a separate process, without configure's environment.
+                    foreach(dir IN LISTS vc_headers)
+                        add_compile_options("/I${dir}")
+                    endforeach()
+                    link_directories(${vc_libraries})
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+endif()
+
 project(AudioCpp LANGUAGES C CXX)
 include(cmake/msvc_showincludes.cmake)
 

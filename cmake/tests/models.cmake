@@ -1443,6 +1443,10 @@ if (cohere_asr IN_LIST AUDIOCPP_LINKED_MODELS AND canary_asr IN_LIST AUDIOCPP_LI
 endif()
 
 # nemotron_3_diar
+add_executable(eng_diar_contract tests/eng_diar/contract.cpp)
+target_include_directories(eng_diar_contract PRIVATE include "${AUDIOCPP_GGML_SOURCE_DIR}/include")
+add_test(NAME eng_diar_contract COMMAND eng_diar_contract)
+
 if (nemotron_3_diar IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(nemotron_3_diar_streaming_test tests/nemotron_3_diar/streaming_schedule_test.cpp)
     add_engine_test(nemotron_3_diar_embedding_artifact_test tests/nemotron_3_diar/embedding_artifact_test.cpp)

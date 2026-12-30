@@ -985,6 +985,23 @@ speaker of a voice conversion, without the server having to store it on disk.
 A malformed `voice_ref`, or inline data that is not a readable WAV, returns HTTP 400. CLI request files and the batch and
 stream endpoints share this request format, so they accept it too.
 
+For a streaming `nemotron_3_diar` session with a Q8_0 GGUF, send mono 16 kHz
+audio to `/v1/tasks/stream` with `request.options.return_diarization_state=true`.
+Keep the final `diarization_state` artifact with id `nemotron_3_diar.replay`.
+To continue, pass it in `request.artifacts` with **only new audio**, starting
+at offset zero. Request another checkpoint to continue again. Schema 1 binds
+the GGUF contents, latency profile, session and decoding options and rate.
+Corruption checks are not authentication. The snapshot contains the original
+float PCM: treat it as private audio. Size and replay work grow with duration;
+the request body limit applies. Replay rebuilds the cache without flushing
+the prefix. Replace previous results with the complete new final timeline,
+since turns at the previous end may continue or change.
+
+The generic stream final result and transcription diarization SSE events
+also expose `speaker_turns_seconds` (speaker_id, start, end) in sample-turn
+order, including overlaps. `speaker_count` counts distinct IDs in that
+object, not the sum of counts across deltas.
+
 A result's artifacts (opaque payloads such as speaker embeddings or acoustic
 tokens) come back in an `artifacts` array. A request takes artifacts in the
 same shape, so a client can send what one result returned in a later request:

@@ -40,6 +40,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -54,6 +55,32 @@ namespace {
 using engine::io::json::Value;
 using minitts::app::base64_decode;
 using minitts::app::base64_encode;
+
+std::string with_speaker_times(std::string json,
+                               const std::vector<engine::runtime::SpeakerTurn> & turns, int sample_rate) {
+    if (sample_rate <= 0 || json.empty() || json.back() != '}') {
+        throw std::runtime_error("invalid diarization event or sample rate");
+    }
+    std::set<std::string> speakers;
+    std::ostringstream fields;
+    fields << std::setprecision(15) << ",\"speaker_turns_seconds\":[";
+    for (size_t i = 0; i < turns.size(); ++i) {
+        const auto & turn = turns[i];
+        speakers.insert(turn.speaker_id);
+        if (i) fields << ',';
+        fields << "{\"speaker_id\":" << json_quote(turn.speaker_id)
+               << ",\"start\":" << static_cast<double>(turn.span.start_sample) / sample_rate
+               << ",\"end\":" << static_cast<double>(turn.span.end_sample) / sample_rate << '}';
+    }
+    fields << "],\"speaker_count\":" << speakers.size() << '}';
+    json.pop_back();
+    return json + fields.str();
+}
+
+std::string speaker_event(const std::vector<engine::runtime::SpeakerTurn> & turns, int rate,
+                          bool final, std::optional<double> ttft = std::nullopt) {
+    return with_speaker_times(diarization_event_json(turns, rate, final, ttft), turns, rate);
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -1783,7 +1810,7 @@ HttpResponse ServerState::run_transcription_stream(
             [&](const engine::runtime::StreamEvent & event) {
                 if (diarization) {
                     if (!event.speaker_turns.empty()) {
-                        write_sse(writer, diarization_event_json(
+                        write_sse(writer, speaker_event(
                             event.speaker_turns, request.audio_input->sample_rate, false));
                     }
                     return;
@@ -1807,7 +1834,7 @@ HttpResponse ServerState::run_transcription_stream(
             },
             busy_timeout_ms);
         if (diarization) {
-            write_sse(writer, diarization_event_json(
+            write_sse(writer, speaker_event(
                 timed_result.result.speaker_turns, request.audio_input->sample_rate, true, timed_result.ttft_ms));
             write_sse_done(writer);
             return;
@@ -2111,7 +2138,7 @@ HttpResponse ServerState::handle_transcription_live(const HttpRequest & request,
                 [&](const engine::runtime::StreamEvent & event) {
                     if (diarization) {
                         if (!event.speaker_turns.empty()) {
-                            write_sse(writer, diarization_event_json(event.speaker_turns, sample_rate, false));
+                            write_sse(writer, speaker_event(event.speaker_turns, sample_rate, false));
                         }
                         return;
                     }
@@ -2134,7 +2161,7 @@ HttpResponse ServerState::handle_transcription_live(const HttpRequest & request,
                 },
                 busy_timeout_ms);
             if (diarization) {
-                write_sse(writer, diarization_event_json(
+                write_sse(writer, speaker_event(
                     timed_result.result.speaker_turns, sample_rate, true, timed_result.ttft_ms));
                 write_sse_done(writer);
                 return;
@@ -2366,10 +2393,14 @@ HttpResponse ServerState::handle_generic_stream(const std::string & body_text) {
                 },
                 busy_timeout_ms, include_artifacts);
             const bool silent_diarization = diarization && !timed_result.ttft_ms.has_value();
-            write_sse(writer, task_stream_done_line(
-                                  silent_diarization
-                                      ? task_result_json_with_timing(timed_result.result, "{\"ttft_ms\":null}")
-                                      : streaming_task_result_json(timed_result.result, timed_result.ttft_ms)));
+            auto result = silent_diarization
+                ? task_result_json_with_timing(timed_result.result, "{\"ttft_ms\":null}")
+                : streaming_task_result_json(timed_result.result, timed_result.ttft_ms);
+            if (diarization && request.audio_input) {
+                result = with_speaker_times(std::move(result), timed_result.result.speaker_turns,
+                                            request.audio_input->sample_rate);
+            }
+            write_sse(writer, task_stream_done_line(result));
             write_sse_done(writer);
         });
     }
@@ -2392,9 +2423,14 @@ HttpResponse ServerState::handle_generic_stream(const std::string & body_text) {
         out << stream_event_json(events[i], diarization, include_artifacts);
     }
     const bool silent_diarization = diarization && !timed_result.ttft_ms.has_value();
-    out << "],\"result\":" << (silent_diarization
+    auto result = silent_diarization
         ? task_result_json_with_timing(timed_result.result, "{\"ttft_ms\":null}")
-        : streaming_task_result_json(timed_result.result, timed_result.ttft_ms)) << "}";
+        : streaming_task_result_json(timed_result.result, timed_result.ttft_ms);
+    if (diarization && request.audio_input) {
+        result = with_speaker_times(std::move(result), timed_result.result.speaker_turns,
+                                    request.audio_input->sample_rate);
+    }
+    out << "],\"result\":" << result << "}";
     return json_response(out.str());
 }
 

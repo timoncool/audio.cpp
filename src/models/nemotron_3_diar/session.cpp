@@ -1,3 +1,5 @@
+#include "engine/framework/runtime/session.h"
+#ifndef ENG_DIAR_CONTRACT
 #include "engine/models/nemotron_3_diar/session.h"
 
 #include "engine/framework/debug/profiler.h"
@@ -6,8 +8,12 @@
 #include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
+#endif
 
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -20,6 +26,69 @@ namespace {
 constexpr const char * kFamily = "nemotron_3_diar";
 constexpr int64_t kSampleRate = 16000;
 constexpr int64_t kOutputHopSamples = 160;
+
+uint64_t fingerprint(const void * data, size_t size, uint64_t hash = 14695981039346656037ULL) {
+    const auto * bytes = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+struct ReplayHeader {
+    uint64_t schema = 0x4449415200000001ULL;
+    uint64_t sample_rate = kSampleRate;
+    uint64_t model;
+    uint64_t preset;
+    uint64_t samples;
+    uint64_t checksum = 0;
+};
+static_assert(sizeof(ReplayHeader) == 48 && sizeof(float) == 4);
+
+std::vector<std::byte> save_replay(uint64_t model, uint64_t preset, const std::vector<float> & pcm) {
+    ReplayHeader header;
+    header.model = model;
+    header.preset = preset;
+    header.samples = pcm.size();
+    if (pcm.empty()) throw std::runtime_error("cannot checkpoint empty diarization audio");
+    std::vector<std::byte> bytes(sizeof(header) + pcm.size() * sizeof(float));
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(header), pcm.data(), pcm.size() * sizeof(float));
+    header.checksum = fingerprint(bytes.data(), bytes.size());
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    return bytes;
+}
+
+runtime::AudioChunk restore_replay(const std::vector<std::byte> & bytes, uint64_t model,
+                                   uint64_t preset, const runtime::TaskRequest & request) {
+    runtime::throw_if_cancelled(request);
+    ReplayHeader header;
+    if (bytes.size() <= sizeof(header)) throw std::runtime_error("truncated diarization checkpoint");
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    const size_t size = bytes.size() - sizeof(header);
+    const auto checksum = header.checksum;
+    header.checksum = 0;
+    if (header.schema != ReplayHeader{}.schema || header.sample_rate != kSampleRate ||
+        header.model != model || header.preset != preset || size % sizeof(float) != 0 ||
+        header.samples != size / sizeof(float) ||
+        checksum != fingerprint(bytes.data() + sizeof(header), size, fingerprint(&header, sizeof(header)))) {
+        throw std::runtime_error("incompatible or corrupt diarization checkpoint");
+    }
+    runtime::AudioChunk chunk;
+    chunk.sample_rate = kSampleRate;
+    chunk.samples.resize(header.samples);
+    std::memcpy(chunk.samples.data(), bytes.data() + sizeof(header), size);
+    for (float sample : chunk.samples) {
+        if (!std::isfinite(sample)) throw std::runtime_error("non-finite diarization checkpoint audio");
+    }
+    return chunk;
+}
+
+std::string speaker_id(int64_t speaker) {
+    return "speaker_" + std::to_string(speaker);
+}
+
+#ifndef ENG_DIAR_CONTRACT
 // Metadata only; weights and activation buffers are allocated separately.
 constexpr size_t kDefaultGraphArenaBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t kDefaultWeightContextBytes = 8ull * 1024ull * 1024ull;
@@ -30,8 +99,35 @@ std::shared_ptr<const T> require_value(std::shared_ptr<const T> value, const cha
     return value;
 }
 
-std::string speaker_id(int64_t speaker) {
-    return "speaker_" + std::to_string(speaker);
+std::pair<uint64_t, uint64_t> replay_identity(const Assets & assets, const std::string & profile,
+                                             const runtime::SessionOptions & session,
+                                             const runtime::TaskRequest & request) {
+    const auto & path = assets.model_weights->source_path();
+    const auto tensors = assets.model_weights->tensors();
+    if (path.extension() != ".gguf" || std::none_of(tensors.begin(), tensors.end(), [](const auto & tensor) {
+            return tensor.dtype == "Q8_0" || tensor.dtype == "q8_0";
+        })) {
+        throw std::runtime_error("Nemotron 3 Diar checkpoints require a Q8_0 GGUF");
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot read diarization GGUF");
+    uint64_t model = 14695981039346656037ULL;
+    char block[65536];
+    while (file.read(block, sizeof(block)) || file.gcount()) {
+        runtime::throw_if_cancelled(request);
+        model = fingerprint(block, file.gcount(), model);
+    }
+    if (!file.eof() || file.bad()) throw std::runtime_error("cannot fingerprint diarization GGUF");
+    uint64_t preset = fingerprint(profile.data(), profile.size());
+    for (const auto * options : {&session.options, &request.options}) {
+        const std::map<std::string, std::string> sorted(options->begin(), options->end());
+        for (const auto & [key, value] : sorted) {
+            if (key == "return_diarization_state" || key == "return_frame_probabilities") continue;
+            preset = fingerprint(key.c_str(), key.size() + 1, preset);
+            preset = fingerprint(value.c_str(), value.size() + 1, preset);
+        }
+    }
+    return {model, preset};
 }
 
 bool wants_frame_probabilities(const std::unordered_map<std::string, std::string> & options) {
@@ -196,7 +292,6 @@ void Session::prepare(const runtime::SessionPreparationRequest & request) {
         throw std::runtime_error("Nemotron 3 diarization requires 16 kHz audio");
     }
     mark_prepared();
-    if (task_.mode == runtime::RunMode::Streaming) reset();
 }
 
 Session::DecodeConfig Session::decode_config(
@@ -414,12 +509,16 @@ void Session::process_embedding_batch(
     }
 }
 
-std::vector<runtime::SpeakerTurn> Session::decode_turns(
+#else
+}  // namespace
+#endif
+
+template<class Config>
+static std::vector<runtime::SpeakerTurn> decode_activity(
     const std::vector<float> & probabilities,
     int64_t frames,
-    const DecodeConfig & config,
-    bool include_open_turns) const {
-    const int64_t speakers = assets_->model_config.num_speakers;
+    const Config & config,
+    bool include_open_turns, int64_t speakers) {
     std::vector<runtime::SpeakerTurn> turns;
     for (int64_t speaker = 0; speaker < speakers; ++speaker) {
         int64_t start = -1;
@@ -456,6 +555,13 @@ std::vector<runtime::SpeakerTurn> Session::decode_turns(
     return turns;
 }
 
+#ifndef ENG_DIAR_CONTRACT
+std::vector<runtime::SpeakerTurn> Session::decode_turns(
+    const std::vector<float> & probabilities, int64_t frames,
+    const DecodeConfig & config, bool include_open_turns) const {
+    return decode_activity(probabilities, frames, config, include_open_turns, assets_->model_config.num_speakers);
+}
+
 runtime::TaskResult Session::run(const runtime::TaskRequest & request) {
     auto results = run_batch({request});
     return std::move(results.front());
@@ -485,6 +591,12 @@ void Session::run_batch(
     std::vector<std::vector<float>> probabilities(requests.size());
     states.reserve(requests.size());
     for (const auto & request : requests) {
+        runtime::throw_if_cancelled(request);
+        for (const auto & artifact : request.input_artifacts) {
+            if (artifact.id == "nemotron_3_diar.replay") {
+                throw std::runtime_error("diarization checkpoint requires streaming mode");
+            }
+        }
         validate_request_options(request.options, *contract_);
         if (!request.audio_input.has_value() || request.audio_input->sample_rate != kSampleRate ||
             request.audio_input->channels <= 0) {
@@ -557,6 +669,7 @@ void Session::run_batch(
         on_result(row, std::move(result));
     };
     for (int64_t start = 0;; start += chunk_len) {
+        for (const auto & request : requests) runtime::throw_if_cancelled(request);
         bool any_active = false;
         int64_t chunk_capacity = 0;
         for (size_t row = 0; row < requests.size(); ++row) {
@@ -636,10 +749,64 @@ void Session::start_stream(const runtime::TaskRequest & request) {
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("Nemotron 3 diarization start_stream() requires streaming mode");
     }
-    validate_request_options(request.options, *contract_);
-    reset();
-    stream_request_ = request;
-    stream_request_.audio_input.reset();
+    runtime::throw_if_cancelled(request);
+    auto validation = request.options;
+    const auto save = runtime::find_option(validation, {"return_diarization_state"});
+    const bool checkpoint = save && runtime::parse_bool_option(*save, "return_diarization_state");
+    validation.erase("return_diarization_state");
+    validate_request_options(validation, *contract_);
+    const auto decoding = decode_config(validation);
+    const runtime::VoiceArtifact * restore = nullptr;
+    for (const auto & artifact : request.input_artifacts) {
+        if (artifact.kind != runtime::ArtifactKind::DiarizationState && artifact.id != "nemotron_3_diar.replay") continue;
+        if (restore || artifact.kind != runtime::ArtifactKind::DiarizationState || artifact.id != "nemotron_3_diar.replay") {
+            throw std::runtime_error("expected one nemotron_3_diar.replay checkpoint");
+        }
+        restore = &artifact;
+    }
+    auto pending = request;
+    pending.audio_input.reset();
+    pending.input_artifacts.clear();
+    runtime::AudioChunk prefix;
+    if (checkpoint || restore) {
+        const auto [model, preset] = replay_identity(*assets_, latency_profile_, options(), request);
+        if (restore) prefix = restore_replay(restore->payload, model, preset, request);
+        // Keep the prefix length separate from the growing recording: incoming offsets restart at zero.
+        ReplayHeader header;
+        header.model = model;
+        header.preset = preset;
+        header.samples = prefix.samples.size();
+        auto & state = pending.input_artifacts.emplace_back();
+        state.payload.resize(sizeof(header));
+        std::memcpy(state.payload.data(), &header, sizeof(header));
+        if (checkpoint) pending.audio_input.emplace().sample_rate = kSampleRate;
+    }
+    auto scheduler = std::make_unique<StreamScheduler>(
+        assets_->feature_config, streaming_config_, assets_->model_config.encoder.subsampling_factor);
+    auto state = std::make_unique<AoscState>(
+        streaming_config_, static_cast<int>(assets_->model_config.num_speakers),
+        static_cast<int>(assets_->model_config.encoder.hidden_size), assets_->silence_embedding);
+    std::vector<float> probabilities;
+    decltype(emitted_stream_turns_) emitted;
+    if (restore) {
+        // Replay without final padding or callbacks; open turns must continue into new audio.
+        for (const auto & window : scheduler->push_audio(prefix)) {
+            runtime::throw_if_cancelled(request);
+            process_window_batch({window}, {state.get()}, {&probabilities});
+        }
+        const auto frames = probabilities.size() / assets_->model_config.num_speakers;
+        for (const auto & turn : decode_turns(probabilities, frames, decoding, false)) {
+            emitted.emplace(turn.span.start_sample, turn.span.end_sample, turn.speaker_id);
+        }
+    }
+    runtime::throw_if_cancelled(request);
+    stream_samples_ = static_cast<int64_t>(prefix.samples.size());
+    if (checkpoint) pending.audio_input->samples = std::move(prefix.samples);
+    stream_scheduler_ = std::move(scheduler);
+    stream_state_ = std::move(state);
+    stream_probabilities_ = std::move(probabilities);
+    emitted_stream_turns_ = std::move(emitted);
+    stream_request_ = std::move(pending);
     stream_started_ = true;
 }
 
@@ -661,6 +828,7 @@ void Session::reset() {
 
 runtime::StreamEvent Session::process_stream_windows(const std::vector<StreamWindow> & windows) {
     for (const auto & window : windows) {
+        runtime::throw_if_cancelled(stream_request_);
         process_window_batch({window}, {stream_state_.get()}, {&stream_probabilities_});
     }
     const int64_t frames = static_cast<int64_t>(
@@ -687,6 +855,23 @@ runtime::StreamEvent Session::process_audio_chunk(const runtime::AudioChunk & ch
     if (!stream_started_ || chunk.sample_rate != kSampleRate || chunk.channels != 1) {
         throw std::runtime_error("Nemotron 3 diarization received an invalid streaming audio chunk");
     }
+    runtime::throw_if_cancelled(stream_request_);
+    if (!stream_request_.input_artifacts.empty()) {
+        ReplayHeader header;
+        std::memcpy(&header, stream_request_.input_artifacts.front().payload.data(), sizeof(header));
+        if (chunk.start_sample != stream_samples_ - static_cast<int64_t>(header.samples)) {
+            throw std::runtime_error("non-contiguous diarization checkpoint audio");
+        }
+        auto next = chunk;
+        next.start_sample = stream_samples_;
+        auto windows = stream_scheduler_->push_audio(next);
+        if (stream_request_.audio_input) {
+            auto & pcm = stream_request_.audio_input->samples;
+            pcm.insert(pcm.end(), chunk.samples.begin(), chunk.samples.end());
+        }
+        stream_samples_ += static_cast<int64_t>(chunk.samples.size());
+        return process_stream_windows(windows);
+    }
     stream_samples_ += static_cast<int64_t>(chunk.samples.size());
     return process_stream_windows(stream_scheduler_->push_audio(chunk));
 }
@@ -694,6 +879,7 @@ runtime::StreamEvent Session::process_audio_chunk(const runtime::AudioChunk & ch
 runtime::TaskResult Session::finalize() {
     require_prepared("Nemotron 3 diarization finalize()");
     if (!stream_started_) throw std::runtime_error("Nemotron 3 diarization has no active stream");
+    runtime::throw_if_cancelled(stream_request_);
     process_stream_windows(stream_scheduler_->finalize());
     const int64_t speakers = assets_->model_config.num_speakers;
     const int64_t expected_frames = stream_samples_ / kOutputHopSamples;
@@ -706,6 +892,15 @@ runtime::TaskResult Session::finalize() {
     if (wants_frame_probabilities(stream_request_.options)) {
         result.output_artifacts.push_back(frame_probability_artifact(
             stream_probabilities_, frames, speakers, latency_profile_, streaming_config_));
+    }
+    runtime::throw_if_cancelled(stream_request_);
+    if (stream_request_.audio_input) {
+        ReplayHeader header;
+        std::memcpy(&header, stream_request_.input_artifacts.front().payload.data(), sizeof(header));
+        result.output_artifacts.push_back(runtime::make_voice_artifact(
+            runtime::ArtifactKind::DiarizationState, "nemotron_3_diar.replay",
+            save_replay(header.model, header.preset, stream_request_.audio_input->samples),
+            {{"schema", "1"}, {"sample_rate", "16000"}, {"latency_profile", latency_profile_}}));
     }
     stream_started_ = false;
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
@@ -730,4 +925,5 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_nemotron_3_diar_loader() {
     return runtime::make_spec_backed_voice_loader(std::move(config));
 }
 
+#endif
 }  // namespace engine::models::nemotron_3_diar
