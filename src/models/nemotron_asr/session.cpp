@@ -575,10 +575,24 @@ runtime::StreamingPolicy NemotronASRStreamingSession::streaming_policy() const {
     return policy;
 }
 
+constexpr char kStreamCancellation[] = "nemotron_asr.stream.cancellation";
+
+void check_stream_cancelled(const runtime::RuntimeCache & cache) {
+    if (const auto * request = cache.find<runtime::TaskRequest>(kStreamCancellation)) {
+        runtime::throw_if_cancelled(*request);
+    }
+}
+
 void NemotronASRStreamingSession::start_stream(const runtime::TaskRequest & request) {
     require_prepared("Nemotron ASR start_stream()");
     validate_request_options(request.options);
     reset();
+    if (request.cancel_flag) {
+        runtime::TaskRequest cancellation;
+        cancellation.cancel_flag = request.cancel_flag;
+        cache().put(kStreamCancellation, std::move(cancellation));
+        check_stream_cancelled(cache());
+    }
     streaming_options_ = request.options;
     streaming_language_ = request.text_input.has_value() ? request.text_input->language : "";
     if (const auto option = runtime::find_option(request.options, {"language"})) {
@@ -618,6 +632,7 @@ void NemotronASRStreamingSession::reset() {
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("Nemotron ASR reset called on non-streaming session");
     }
+    cache().erase(kStreamCancellation);
     streaming_waveform_.clear();
     streaming_waveform_base_ = 0;
     received_samples_ = 0;
@@ -647,6 +662,7 @@ runtime::StreamEvent NemotronASRStreamingSession::process_audio_chunk(const runt
         throw std::runtime_error(
             "Nemotron ASR process_audio_chunk requires an active stream");
     }
+    check_stream_cancelled(cache());
     if (chunk.sample_rate != assets_->config.frontend.sample_rate ||
         chunk.channels != 1) {
         throw std::runtime_error(
@@ -659,9 +675,11 @@ runtime::StreamEvent NemotronASRStreamingSession::process_audio_chunk(const runt
     if (masked_streams_ != nullptr) {
         masked_streams_->push_audio(chunk.samples.data(), chunk.samples.size());
         masked_streams_->process(false);
+        check_stream_cancelled(cache());
         auto event = take_masked_event(false);
         if (stream_event_sink_ && !event.speaker_turns.empty()) {
             stream_event_sink_(event);
+            check_stream_cancelled(cache());
             return {};
         }
         return event;
@@ -673,9 +691,12 @@ runtime::StreamEvent NemotronASRStreamingSession::process_audio_chunk(const runt
 
 void NemotronASRStreamingSession::process_feature_chunk(
     const NemotronFrontendFeatures & features) {
+    check_stream_cancelled(cache());
     auto encoded = encoder_->encode_stream_chunk(
         features, prompt_id_, lookahead_, encoder_stream_state_);
+    check_stream_cancelled(cache());
     decoder_->decode_stream_chunk(encoded, decoder_stream_state_);
+    check_stream_cancelled(cache());
     ++chunks_processed_;
 }
 
@@ -707,23 +728,52 @@ runtime::StreamEvent NemotronASRStreamingSession::take_masked_event(bool final) 
     return event;
 }
 
+runtime::StreamEvent transcript_update(runtime::PartialTextPublisher & partials,
+    const runtime::Transcript & transcript, const std::vector<runtime::WordTimestamp> & tokens,
+    int64_t received, bool final) {
+    runtime::StreamEvent event;
+    event.is_final = final;
+    auto delta = partials.publish(transcript.text);
+    if (!delta.empty()) {
+        event.partial_text = runtime::Transcript{std::move(delta), transcript.language};
+    }
+    event.word_timestamps = build_word_timestamps(tokens);
+    // The last word may still gain pieces. Flush frames can extend beyond real audio.
+    if (!final && !event.word_timestamps.empty()) event.word_timestamps.pop_back();
+    for (auto & word : event.word_timestamps) {
+        word.span.start_sample = std::min(word.span.start_sample, received);
+        word.span.end_sample = std::min(word.span.end_sample, received);
+    }
+    event.word_timestamps_update = runtime::WordTimestampsUpdate::ReplaceFinal;
+    return event;
+}
+
 runtime::StreamEvent NemotronASRStreamingSession::publish_stream_update() {
     runtime::StreamEvent event;
     if (stream_segments_ != nullptr) {
         event.speaker_turns = attribute_stream_words(false);
     }
-    auto delta = partials_.publish(decoder_stream_state_.decoded.text);
-    if (delta.empty() && event.speaker_turns.empty()) {
-        return event;
+    if (decoder_stream_state_.decoded.text != partials_.published()) {
+        auto decoded = decoder_->stream_result(decoder_stream_state_);
+        auto update = transcript_update(partials_, {std::move(decoded.text), streaming_language_},
+                                        decoded.token_timestamps, received_samples_, false);
+        update.speaker_turns = std::move(event.speaker_turns);
+        event = std::move(update);
     }
-    if (!delta.empty()) {
-        event.partial_text = runtime::Transcript{std::move(delta), streaming_language_};
-    }
+    if (!event.partial_text && event.speaker_turns.empty()) return {};
     if (stream_event_sink_) {
         stream_event_sink_(event);
+        check_stream_cancelled(cache());
         return {};
     }
     return event;
+}
+
+NemotronFrontendFeatures extract_stream_tail(const NemotronFrontend & frontend,
+    std::vector<float> waveform, int64_t samples_per_chunk) {
+    // Complete the last STFT window before extraction, even for a sub-hop tail.
+    waveform.resize(static_cast<size_t>(samples_per_chunk), 0.0f);
+    return frontend.extract_waveform(waveform, false);
 }
 
 runtime::StreamEvent NemotronASRStreamingSession::process_available_chunks(
@@ -748,6 +798,8 @@ runtime::StreamEvent NemotronASRStreamingSession::process_available_chunks(
                 combined.partial_text = runtime::Transcript{"", streaming_language_};
             }
             combined.partial_text->text += event.partial_text->text;
+            combined.word_timestamps = std::move(event.word_timestamps);
+            combined.word_timestamps_update = event.word_timestamps_update;
         }
         if (!stream_event_sink_) {
             combined.speaker_turns.insert(
@@ -783,6 +835,7 @@ runtime::StreamEvent NemotronASRStreamingSession::process_available_chunks(
         (received_samples_ >= first_samples || flush_tail)) {
         auto first_waveform = waveform_slice(
             0, std::min<int64_t>(received_samples_, first_samples));
+        first_waveform.resize(static_cast<size_t>(first_samples), 0.0f);
         auto features = pad_features(
             frontend_.extract_waveform(first_waveform, true), first_mel_frames);
         process_feature_chunk(features);
@@ -807,10 +860,9 @@ runtime::StreamEvent NemotronASRStreamingSession::process_available_chunks(
 
     if (flush_tail && first_chunk_processed_) {
         const int64_t tail_samples = received_samples_ - next_chunk_start_;
-        if (tail_samples > fc.win_length) {
-            auto waveform = waveform_slice(next_chunk_start_, received_samples_);
-            auto features = pad_features(
-                frontend_.extract_waveform(waveform, false), mel_frames_per_chunk);
+        if (tail_samples > (fc.n_fft - fc.win_length) / 2) {
+            auto features = extract_stream_tail(frontend_, waveform_slice(next_chunk_start_, received_samples_),
+                                                samples_per_chunk);
             process_feature_chunk(features);
             publish();
         }
@@ -848,6 +900,7 @@ runtime::TaskResult NemotronASRStreamingSession::finalize() {
     if (!stream_started_ || finalized_) {
         throw std::runtime_error("Nemotron ASR finalize requires an active stream");
     }
+    check_stream_cancelled(cache());
     if (received_samples_ == 0) {
         throw std::runtime_error("Nemotron ASR finalize requires streamed audio");
     }
@@ -856,8 +909,11 @@ runtime::TaskResult NemotronASRStreamingSession::finalize() {
     }
     if (masked_streams_ != nullptr) {
         masked_streams_->process(true);
-        const auto event = take_masked_event(true);
-        if (stream_event_sink_ && !event.speaker_turns.empty()) stream_event_sink_(event);
+        check_stream_cancelled(cache());
+        auto event = take_masked_event(true);
+        event.is_final = true;
+        if (stream_event_sink_) stream_event_sink_(event);
+        check_stream_cancelled(cache());
         runtime::TaskResult result;
         result.text_output = runtime::Transcript{"", streaming_language_};
         attach_speaker_outputs(result, masked_streams_->segments().segments(), true);
@@ -871,13 +927,14 @@ runtime::TaskResult NemotronASRStreamingSession::finalize() {
     auto decoded = decoder_->stream_result(decoder_stream_state_);
     runtime::TaskResult result;
     result.text_output = runtime::Transcript{decoded.text, streaming_language_};
-    result.word_timestamps = build_word_timestamps(decoded.token_timestamps);
+    auto event = transcript_update(partials_, *result.text_output, decoded.token_timestamps, received_samples_, true);
     if (stream_segments_ != nullptr) {
-        runtime::StreamEvent event;
         event.speaker_turns = attribute_stream_words(true);
-        if (stream_event_sink_ && !event.speaker_turns.empty()) stream_event_sink_(event);
         attach_speaker_outputs(result, stream_segments_->segments(), false);
     }
+    if (stream_event_sink_) stream_event_sink_(event);
+    check_stream_cancelled(cache());
+    result.word_timestamps = std::move(event.word_timestamps);
     finalized_ = true;
     stream_started_ = false;
     streaming_waveform_.clear();

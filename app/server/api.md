@@ -563,8 +563,14 @@ Which models send what: `transcript.words.delta` comes from `gigaam_asr` (with `
 Parakeet TDT's buffered streaming (whole lists without its provisional last word) and `crisperwhisper` with
 `return_timestamps` (whole lists, per window). `gigaam_asr` with `chunking_strategy` (or `endpoint_silence_ms`) and a
 streaming VAD in its session options also sends `speech_started` and `transcript.text.segment`, and `kroko_asr` with
-`enable_endpoint` sends `transcript.text.segment`. `nemotron_asr` returns its timestamps (one per token piece) only
-with the final result, so they appear in `transcript.text.done`.
+`enable_endpoint` sends `transcript.text.segment`. For `nemotron_asr`, send contiguous mono PCM at the model
+sample rate. Text deltas can include an unfinished word. Word updates hold it back until the next word or
+end of input; close the request body to flush the last phrase without adding silence. The final
+`transcript.text.done` contains the complete transcript, not another delta. Masked speaker mode emits turns
+instead of word timings.
+
+Parakeet TDT v3's offline `audio_chunk_mode=vad` uses a separate model (Silero by default). It does not
+expose native Parakeet Ultra VAD scores or their timestamps.
 
 ### Request: `application/json`
 

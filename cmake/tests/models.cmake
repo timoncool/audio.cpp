@@ -1462,6 +1462,9 @@ if (nemotron_3_diar IN_LIST AUDIOCPP_LINKED_MODELS)
 endif()
 
 # nemotron_asr
+if (nemotron_asr IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(eng_live_contract tests/eng_live/contract.cpp)
+endif()
 if (nemotron_asr IN_LIST AUDIOCPP_LINKED_MODELS AND nemotron_3_diar IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(nemotron_asr_speaker_tagging_test tests/nemotron_asr/speaker_tagging_test.cpp)
 endif()
