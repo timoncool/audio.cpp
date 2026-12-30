@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -52,6 +53,17 @@ constexpr int64_t kContextSamples = 64;
 constexpr int64_t kInputSamples = kChunkSamples + kContextSamples;
 constexpr int64_t kCutoff = 129;
 constexpr int64_t kHiddenSize = 128;
+
+runtime::VoiceArtifact frame_scores(const float * scores, size_t count, int64_t valid_samples) {
+    runtime::VoiceArtifact artifact;
+    artifact.id = "silero_vad.probabilities.f32";
+    artifact.meta = {{"sample_rate", std::to_string(kSampleRate)},
+                     {"hop_samples", std::to_string(kChunkSamples)},
+                     {"valid_samples", std::to_string(valid_samples)}};
+    artifact.payload.resize(count * sizeof(float));
+    if (count) std::memcpy(artifact.payload.data(), scores, artifact.payload.size());
+    return artifact;
+}
 
 core::TensorValue load_f32_bias(
     core::BackendWeightStore & store,
@@ -341,6 +353,10 @@ SileroRuntime::ChunkResult SileroRuntime::infer_chunk(
     const auto read_start = Clock::now();
     std::vector<float> probability(static_cast<size_t>(batch), 0.0f);
     core::read_tensor_f32_into(chunk_graph_->probability.tensor, probability);
+    for (float score : probability) {
+        if (!(score >= 0.0f && score <= 1.0f))
+            throw std::runtime_error("invalid Silero VAD probability");
+    }
     core::read_tensor_f32_into(chunk_graph_->hidden_out.tensor, hidden_);
     core::read_tensor_f32_into(chunk_graph_->cell_out.tensor, cell_);
     engine::debug::timing_log_scalar("silero_vad.chunk.output_read_ms", engine::debug::elapsed_ms(read_start));
@@ -546,6 +562,7 @@ runtime::TaskResult SileroRuntime::build_offline_result(
         config);
 
     runtime::TaskResult result;
+    result.output_artifacts.push_back(frame_scores(probabilities.data(), probabilities.size(), waveform.size()));
     for (const auto & segment : timestamps) {
         result.speech_segments.push_back({
             {segment.start, segment.end},
@@ -656,6 +673,7 @@ runtime::StreamEvent SileroRuntime::process_chunk(const runtime::AudioChunk & ch
     const float probability = chunk_result.probability[0];
     const auto postprocess_start = Clock::now();
     auto event = build_stream_event(probability, config, chunk.start_sample);
+    event.output_artifacts.push_back(frame_scores(&probability, 1, kChunkSamples));
     current_sample_ = chunk.start_sample + static_cast<int64_t>(chunk.samples.size());
     engine::debug::timing_log_scalar("silero_vad.streaming.postprocess_ms", engine::debug::elapsed_ms(postprocess_start));
     engine::debug::timing_log_scalar("silero_vad.streaming.chunk.total_ms", engine::debug::elapsed_ms(total_start));

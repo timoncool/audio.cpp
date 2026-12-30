@@ -12,6 +12,14 @@ endif()
 target_link_libraries(eng_lang_contract PRIVATE engine_runtime ggml)
 add_test(NAME eng_lang_contract COMMAND eng_lang_contract)
 
+add_library(eng_vad_server_check OBJECT EXCLUDE_FROM_ALL app/server/runtime.cpp)
+target_include_directories(eng_vad_server_check PRIVATE include "${AUDIOCPP_GGML_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_executable(eng_vad_contract tests/eng_vad/contract.cpp)
+target_include_directories(eng_vad_contract PRIVATE include "${AUDIOCPP_GGML_SOURCE_DIR}/include")
+add_dependencies(eng_vad_contract eng_vad_server_check engine_model_silero_vad)
+add_test(NAME eng_vad_contract COMMAND eng_vad_contract)
+
 set(MAT_TTS_V3_GGUF "" CACHE FILEPATH "Mat-TTS v3 GGUF for local parity tests")
 set(MAT_TTS_V3_WEIGHTS "" CACHE PATH "Original Mat-TTS v3 weights directory")
 set(MAT_TTS_V3_PACKAGE "" CACHE PATH "Native Mat-TTS package with RUAccent and CAM++")

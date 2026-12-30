@@ -39,6 +39,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -249,6 +250,9 @@ HttpResponse ServerState::handle_request(const HttpRequest & request, bool use_f
         [this](const HttpRequest & extra) -> std::optional<HttpResponse> {
             if (extra.method == "POST" && extra.path == "/v1/audio/language") {
                 return handle_language(extra);
+            }
+            if (extra.method == "POST" && extra.path == "/v1/audio/vad") {
+                return handle_vad(extra);
             }
             if (extra.method == "GET" && extra.path == "/v1/recipes") {
                 return json_response(recipes_json());
@@ -751,6 +755,16 @@ void ServerState::evict_for_model_limit(const LoadedModel & loading) {
     }
 }
 
+engine::runtime::SessionOptions ServerState::model_session_options(const LoadedModel & model) const {
+    engine::runtime::SessionOptions options;
+    options.backend.type = config_.backend;
+    options.backend.impl = config_.backend_impl;
+    options.backend.device = model.config.device.value_or(config_.device);
+    options.backend.threads = config_.threads;
+    options.options = model.config.session_options;
+    return options;
+}
+
 void ServerState::ensure_model_loaded_locked(LoadedModel & model) {
     const ScopedOmpNumThreads omp_threads(config_.threads);
     last_activity_ms_.store(steady_now_ms(), std::memory_order_relaxed);
@@ -786,12 +800,7 @@ void ServerState::ensure_model_loaded_locked(LoadedModel & model) {
     load_request.weight_id = model.config.weight_id;
     load_request.options = model.config.load_options;
 
-    engine::runtime::SessionOptions session_options;
-    session_options.backend.type = config_.backend;
-    session_options.backend.impl = config_.backend_impl;
-    session_options.backend.device = model.config.device.value_or(config_.device);
-    session_options.backend.threads = config_.threads;
-    session_options.options = model.config.session_options;
+    auto session_options = model_session_options(model);
 
     engine::debug::trace_log_scalar("server.model.id", model.config.id);
     engine::debug::trace_log_scalar("server.model.path", model.config.path.string());
@@ -1864,6 +1873,101 @@ HttpResponse ServerState::run_transcription_stream(
     });
 }
 
+HttpResponse ServerState::handle_vad(const HttpRequest & request) {
+    using namespace engine::runtime;
+    throw_if_client_disconnected();
+    std::string id, stream_id;
+    bool reset = false, flush = false, cancel = false;
+    AudioBuffer audio;
+    try {
+        const auto type = request.headers.find("content-type");
+        if (type == request.headers.end()) throw InvalidRequestError("expected multipart/form-data");
+        const auto boundary = extract_multipart_boundary(type->second);
+        if (!boundary) throw InvalidRequestError("missing multipart boundary");
+        const auto parts = parse_multipart_body(request.body, *boundary);
+        const MultipartPart * file = nullptr;
+        std::set<std::string> fields;
+        for (const auto & part : parts) {
+            if (!fields.insert(part.name).second) throw InvalidRequestError("duplicate field: " + part.name);
+            if (part.name == "model") id = part.data;
+            else if (part.name == "file") file = &part;
+            else if (part.name == "stream_id") stream_id = part.data;
+            else if (part.name == "reset" || part.name == "flush" || part.name == "cancel") {
+                if (part.data != "true" && part.data != "false")
+                    throw InvalidRequestError(part.name + " must be true or false");
+                if (part.name == "reset") reset = part.data == "true";
+                if (part.name == "flush") flush = part.data == "true";
+                if (part.name == "cancel") cancel = part.data == "true";
+            } else throw InvalidRequestError("unknown field: " + part.name);
+        }
+        if (id.empty()) throw InvalidRequestError("VAD requires model");
+        if (stream_id.empty()) {
+            if (fields.size() != 2 || !file) throw InvalidRequestError("expected file and model or nonempty stream_id");
+            flush = true;
+        }
+        if (cancel && (file || reset || flush)) throw InvalidRequestError("cancel requires only model and stream_id");
+        if (!file && !flush && !cancel && !reset) throw InvalidRequestError("missing VAD file");
+        if (file) {
+            audio = minitts::cli::read_audio_buffer(std::string_view(file->data));
+            if (audio.channels != 1 || audio.sample_rate != VadFrames::sample_rate || audio.samples.empty())
+                throw InvalidRequestError("expected nonempty mono 16000 Hz WAV");
+        }
+    } catch (const std::runtime_error & error) {
+        throw InvalidRequestError(error.what());
+    }
+
+    auto & model = require_model(Value::make_object({{"model", Value::make_string(id)}}));
+    auto lock = acquire_model_run(model, std::nullopt);
+    if (model.config.family != "silero_vad" || model.task.task != VoiceTaskKind::Vad)
+        throw InvalidRequestError("VAD requires silero_vad task=vad");
+    if (cancel) {
+        model.vad_streams.erase(stream_id);
+        return json_response("{\"cancelled\":true}");
+    }
+    // Keep the stream detached until successful completion: failed inference
+    // or disconnect must not leave a partially advanced recurrent state.
+    LoadedModel::VadStream state;
+    if (!stream_id.empty()) {
+        auto previous = model.vad_streams.extract(stream_id);
+        if (!reset) {
+            if (previous.empty()) throw InvalidRequestError("unknown VAD stream; start with reset=true");
+            state = std::move(previous.mapped());
+        }
+        if (!flush && model.vad_streams.size() >= 16)
+            throw ServerBusyError("too many active VAD streams");
+    }
+    throw_if_client_disconnected();
+    ensure_model_loaded_locked(model);
+    if (!state.session) {
+        auto options = model_session_options(model);
+        options.options["silero_vad.frame_scores"] = "true";
+        state.session = model.model->create_task_session({VoiceTaskKind::Vad, RunMode::Streaming}, options);
+        state.session->prepare({});
+    }
+    auto & stream = dynamic_cast<IStreamingVoiceTaskSession &>(*state.session);
+    const auto start = state.frames.pending.start_sample;
+    const auto scores = state.frames.append(audio.samples, flush, [&](const AudioChunk & chunk) {
+        throw_if_client_disconnected();
+        return stream.process_audio_chunk(chunk);
+    });
+    if (flush) stream.finalize();
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "{\"sample_rate\":" << VadFrames::sample_rate << ",\"hop_samples\":" << VadFrames::hop_samples
+        << ",\"start_sample\":" << start << ",\"valid_samples\":" << state.frames.pending.start_sample - start
+        << ",\"probabilities\":[" << std::setprecision(std::numeric_limits<float>::max_digits10);
+    for (size_t i = 0; i < scores.size(); ++i) {
+        if (i) out << ',';
+        out << scores[i];
+    }
+    out << "]}";
+    throw_if_client_disconnected();
+    if (!flush) model.vad_streams.emplace(stream_id, std::move(state));
+    last_activity_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+    model.last_used_ms.store(steady_now_ms(), std::memory_order_relaxed);
+    return json_response(out.str());
+}
+
 HttpResponse ServerState::handle_language(const HttpRequest & request) {
     using engine::runtime::InvalidRequestError;
     throw_if_client_disconnected();
@@ -2736,6 +2840,7 @@ void ServerState::LoadedModel::discard_session() {
 }
 
 void ServerState::LoadedModel::unload() {
+    vad_streams.clear();
     discard_session();
     model.reset();
     loaded.store(false);

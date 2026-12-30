@@ -693,6 +693,37 @@ Each frame is `data: <JSON>` followed by a blank line. See the operation descrip
 - [BatchDone](#schema-batchdone)
 - [StreamError](#schema-streamerror)
 
+## `POST /v1/audio/vad`
+
+Send multipart `model` (configured `silero_vad`, task `vad`) and `file`
+(nonempty mono 16000 Hz WAV). A whole file is flushed automatically.
+The result contains raw speech probabilities before thresholding, including
+silence. For example, a 519-sample file can return:
+
+```json
+{"sample_rate":16000,"hop_samples":512,"start_sample":0,"valid_samples":519,"probabilities":[0.012,0.67]}
+```
+
+Frame i starts at `start_sample + i * hop_samples` relative to the first
+real sample. `valid_samples` counts real samples represented **in this reply**,
+excluding final zero padding. The last frame ends at
+`start_sample + valid_samples` (exclusive). No frame is emitted for an
+incomplete window until more samples arrive or the stream is flushed.
+
+For live input send ordered requests with the same model and a unique
+nonempty `stream_id`. Each file is an independently encoded WAV chunk.
+
+- Start or replace a stream with `reset=true`, optionally with the first file.
+- Continue with `file`. Concatenate the probabilities, even across empty replies.
+- End with `flush=true`, optionally with the last file. Only a nonempty tail
+  is padded. The stream is released.
+- Send `cancel=true` without audio to discard history and pending samples
+  without emitting a tail. Returns `{"cancelled":true}`.
+
+Up to 16 streams per model are held in this server process. Unloading the
+model discards streams. Unknown continuations are rejected; after an error
+or disconnect start a new recording with `reset=true`.
+
 ## `POST /v1/audio/language`
 
 Use a full build or include `voxlingua107` in a custom model set.

@@ -18,6 +18,9 @@
 #include "engine/framework/runtime/session.h"
 
 #include <atomic>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -32,6 +35,40 @@
 namespace minitts::server {
 
 class DuplexRegistry;
+
+struct VadFrames {
+    static constexpr int sample_rate = 16000;
+    static constexpr size_t hop_samples = 512;
+    engine::runtime::AudioChunk pending{sample_rate, 1, 0, {}};
+
+    template<class Process>
+    std::vector<float> append(const std::vector<float> & samples, bool flush, Process process) {
+        std::vector<float> scores;
+        size_t offset = 0;
+        while (offset < samples.size() || (flush && !pending.samples.empty())) {
+            const auto count = std::min(hop_samples - pending.samples.size(), samples.size() - offset);
+            pending.samples.insert(pending.samples.end(), samples.begin() + offset, samples.begin() + offset + count);
+            offset += count;
+            if (!flush && pending.samples.size() < hop_samples) break;
+            const auto valid = pending.samples.size();
+            pending.samples.resize(hop_samples, 0.0f);
+            const auto event = process(pending);
+            const auto & artifact = event.output_artifacts.at(0);
+            if (artifact.id != "silero_vad.probabilities.f32" || artifact.payload.size() != sizeof(float) ||
+                artifact.meta.at("sample_rate") != std::to_string(sample_rate) ||
+                artifact.meta.at("hop_samples") != std::to_string(hop_samples))
+                throw std::runtime_error("unexpected Silero VAD frame format");
+            float score;
+            std::memcpy(&score, artifact.payload.data(), sizeof(score));
+            if (!(score >= 0.0f && score <= 1.0f))
+                throw std::runtime_error("invalid Silero VAD frame probability");
+            scores.push_back(score);
+            pending.start_sample += valid;
+            pending.samples.clear();
+        }
+        return scores;
+    }
+};
 
 class ServerState final : public IHttpHandler, public ServerFrontendContext {
 public:
@@ -58,6 +95,11 @@ private:
     friend struct RequestDispatcher;
 
     struct LoadedModel {
+        struct VadStream {
+            std::unique_ptr<engine::runtime::IVoiceTaskSession> session;
+            VadFrames frames;
+        };
+        std::unordered_map<std::string, VadStream> vad_streams;
         ServerModelConfig config;
         engine::runtime::TaskSpec task;
         std::unique_ptr<engine::runtime::ILoadedVoiceModel> model;
@@ -138,6 +180,7 @@ private:
     RuntimeVoicePreset load_runtime_voice_preset(const ServerModelConfig::VoicePreset & preset) const;
     void load_voice_presets(LoadedModel & model) const;
     void ensure_model_loaded_locked(LoadedModel & model);
+    engine::runtime::SessionOptions model_session_options(const LoadedModel & model) const;
     // With max_loaded_models set, unload least recently used idle models until
     // `loading` fits within the limit. A model mid-inference is never a victim;
     // when nothing can be evicted this throws ServerBusyError (-> HTTP 503).
@@ -205,6 +248,7 @@ private:
         std::optional<int> busy_timeout_ms = std::nullopt,
         bool detail = false);
     HttpResponse handle_language(const HttpRequest & request);
+    HttpResponse handle_vad(const HttpRequest & request);
     HttpResponse handle_alignment(const HttpRequest & request);
     HttpResponse handle_alignment_multipart(const std::string & body_text, const std::string & boundary);
     HttpResponse run_alignment(

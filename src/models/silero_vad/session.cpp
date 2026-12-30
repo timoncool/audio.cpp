@@ -58,6 +58,11 @@ SileroVADConfig silero_config_from_options(
     return config;
 }
 
+bool include_frame_scores(const runtime::SessionOptions & options) {
+    const auto it = options.options.find("silero_vad.frame_scores");
+    return it != options.options.end() && runtime::parse_bool_option(it->second, it->first);
+}
+
 engine::assets::TensorStorageType silero_weight_type_from_options(const runtime::SessionOptions & options) {
     const auto it = options.options.find("silero_vad.weight_type");
     if (it == options.options.end()) {
@@ -179,6 +184,7 @@ runtime::TaskResult SileroVADSession::run(const runtime::TaskRequest & request) 
     const auto config = silero_config_from_options(request.options, &default_config_);
     const auto wall_start = std::chrono::steady_clock::now();
     auto result = runtime_.run_offline(*request.audio_input, config);
+    if (!include_frame_scores(options())) result.output_artifacts.pop_back();
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
@@ -195,6 +201,7 @@ runtime::StreamEvent SileroVADSession::process_audio_chunk(const runtime::AudioC
     }
     const auto wall_start = std::chrono::steady_clock::now();
     auto event = runtime_.process_chunk(chunk, default_config_);
+    if (!include_frame_scores(options())) event.output_artifacts.pop_back();
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return event;
 }
