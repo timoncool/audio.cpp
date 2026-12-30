@@ -247,6 +247,9 @@ HttpResponse ServerState::handle_request(const HttpRequest & request, bool use_f
         config_.cancels_on_disconnect() ? &request.client_disconnected : nullptr);
     auto response = RequestDispatcher::handle(*this, request, use_frontends,
         [this](const HttpRequest & extra) -> std::optional<HttpResponse> {
+            if (extra.method == "POST" && extra.path == "/v1/audio/language") {
+                return handle_language(extra);
+            }
             if (extra.method == "GET" && extra.path == "/v1/recipes") {
                 return json_response(recipes_json());
             }
@@ -1859,6 +1862,59 @@ HttpResponse ServerState::run_transcription_stream(
                 "}");
         write_sse_done(writer);
     });
+}
+
+HttpResponse ServerState::handle_language(const HttpRequest & request) {
+    using engine::runtime::InvalidRequestError;
+    throw_if_client_disconnected();
+    engine::runtime::TaskRequest task;
+    std::string id;
+    try {
+        const auto type = request.headers.find("content-type");
+        if (type == request.headers.end()) throw InvalidRequestError("expected multipart/form-data");
+        const auto boundary = extract_multipart_boundary(type->second);
+        if (!boundary) throw InvalidRequestError("missing multipart boundary");
+        const auto parts = parse_multipart_body(request.body, *boundary);
+        const MultipartPart * file = nullptr;
+        for (const auto & part : parts) {
+            if (part.name == "model" && id.empty() && !part.data.empty()) {
+                id = part.data;
+            } else if (part.name == "file" && !file) {
+                file = &part;
+            } else if (part.name == "allowed" && !task.option_arrays.count("allowed")) {
+                const auto codes = engine::io::json::parse(part.data);
+                auto & allowed = task.option_arrays["allowed"];
+                for (const auto & code : codes.as_array()) allowed.push_back(code.as_string());
+            } else {
+                throw InvalidRequestError("invalid or duplicate field: " + part.name);
+            }
+        }
+        if (!file || file->data.empty() || id.empty())
+            throw InvalidRequestError("language detection requires file and model");
+        task.audio_input = minitts::cli::read_audio_buffer(std::string_view(file->data));
+        if (task.audio_input->channels != 1 || task.audio_input->sample_rate != 16000 ||
+            task.audio_input->samples.size() < 8000)
+            throw InvalidRequestError("expected mono 16000 Hz WAV with at least 8000 samples");
+    } catch (const std::runtime_error & error) {
+        throw InvalidRequestError(error.what());
+    }
+    auto & model = require_model(Value::make_object({{"model", Value::make_string(id)}}));
+    {
+        std::shared_lock<std::shared_mutex> lock(model.metadata_mutex);
+        if (model.config.family != "voxlingua107" ||
+            model.task.task != engine::runtime::VoiceTaskKind::AudioClassification ||
+            model.task.mode != engine::runtime::RunMode::Offline)
+            throw InvalidRequestError("language detection requires offline voxlingua107 task=cls");
+    }
+    try {
+        auto result = run_model(model, task);
+        const auto & output = result.result.custom_schema_output;
+        if (!output || output->schema != "voxlingua107")
+            throw std::runtime_error("missing VoxLingua107 classification");
+        return json_response(engine::io::json::stringify(output->data));
+    } catch (const std::invalid_argument & error) {
+        throw InvalidRequestError(error.what());
+    }
 }
 
 HttpResponse ServerState::handle_alignment(const HttpRequest & request) {

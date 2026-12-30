@@ -687,6 +687,36 @@ Each frame is `data: <JSON>` followed by a blank line. See the operation descrip
 - [BatchDone](#schema-batchdone)
 - [StreamError](#schema-streamerror)
 
+## `POST /v1/audio/language`
+
+Use a full build or include `voxlingua107` in a custom model set.
+Configure the standard server with `--family voxlingua107 --task cls --mode offline
+--model lid.gguf --model-id lid`. This classifier does not use an ASR language.
+
+```sh
+curl http://localhost:8080/v1/audio/language -F model=lid -F file=@speech.wav \
+  -F 'allowed=["ru","uk"]'
+```
+
+Send multipart WAV (mono, 16 kHz, at least 8000 samples). Only the first
+30 seconds are classified. Omit `allowed` or send `[]` for all 107 labels.
+Unknown codes are errors. Probabilities are softmax over distinct allowed
+classes, descending with checkpoint order breaking ties. Example format:
+
+```json
+{"ranked":[{"language":"ru","probability":0.8},{"language":"uk","probability":0.2}]}
+```
+
+Model reference: SpeechBrain `speechbrain/lang-id-voxlingua107-ecapa`
+(VoxLingua107, Valk & Alumäe). This implementation expects a prepared GGUF:
+`general.architecture=voxlingua107`, integer `voxlingua107.n_mels` and
+`voxlingua107.labels` (107 unique lowercase codes in classifier row order).
+The `embedding_model.` tensors use ECAPA Blocks layout (1024 channels,
+3072 MFA, 256 embedding) with evaluation normalization folded into weights.
+The classifier uses `classifier.hidden.{weight,bias}` (512 by 256), LeakyReLU
+(0.01), then `classifier.output.{weight,bias}` (107 by 512), also with
+normalization folded. Raw training checkpoints are not accepted.
+
 ## `POST /v1/audio/alignments`
 
 Multipart forced-alignment request using uploaded audio bytes and a known transcript. Use this when the server cannot see the client's local audio path, for example when the server is remote or running in Docker.

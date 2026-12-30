@@ -2811,6 +2811,12 @@ audiocpp_add_model(gigaam_asr
         engine::models::gigaam_asr::make_gigaam_asr_loader
 )
 
+audiocpp_add_model(voxlingua107
+    SOURCES src/framework/modules/speaker_encoders/voxlingua.cpp
+    INCLUDES engine/framework/modules/speaker_encoders/voxlingua.h
+    LOADERS engine::modules::voxlingua::make_loader
+)
+
 audiocpp_add_model(speaker_encoders
     ALIASES redimnet wespeaker
     SOURCES

@@ -5,6 +5,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
 
 # Offline parity probes; do not register a synthesis engine until the
 # complete native pipeline is available.
+add_executable(eng_lang_contract tests/eng_lang/contract.cpp)
+if (NOT "voxlingua107" IN_LIST AUDIOCPP_LINKED_MODELS)
+    target_sources(eng_lang_contract PRIVATE $<TARGET_OBJECTS:engine_model_voxlingua107>)
+endif()
+target_link_libraries(eng_lang_contract PRIVATE engine_runtime ggml)
+add_test(NAME eng_lang_contract COMMAND eng_lang_contract)
+
 set(MAT_TTS_V3_GGUF "" CACHE FILEPATH "Mat-TTS v3 GGUF for local parity tests")
 set(MAT_TTS_V3_WEIGHTS "" CACHE PATH "Original Mat-TTS v3 weights directory")
 set(MAT_TTS_V3_PACKAGE "" CACHE PATH "Native Mat-TTS package with RUAccent and CAM++")

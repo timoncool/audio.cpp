@@ -204,6 +204,7 @@ private:
         const engine::runtime::TaskRequest & request,
         std::optional<int> busy_timeout_ms = std::nullopt,
         bool detail = false);
+    HttpResponse handle_language(const HttpRequest & request);
     HttpResponse handle_alignment(const HttpRequest & request);
     HttpResponse handle_alignment_multipart(const std::string & body_text, const std::string & boundary);
     HttpResponse run_alignment(
