@@ -35,24 +35,32 @@
       {
         "name": "seed",
         "type": "int",
+        "min": 0,
+        "default": 42,
         "required": false,
         "description": "Mat-TTS seed"
       },
       {
         "name": "gender",
-        "type": "string",
+        "type": "enum",
+        "values": ["any", "male", "female"],
+        "default": "any",
         "required": false,
         "description": "Mat-TTS gender"
       },
       {
         "name": "emotion",
-        "type": "string",
+        "type": "enum",
+        "values": ["neutral", "happy", "angry", "sad", "surprised", "fear", "ironic", "disgust"],
+        "default": "neutral",
         "required": false,
         "description": "Mat-TTS emotion"
       },
       {
         "name": "style",
-        "type": "string",
+        "type": "enum",
+        "values": ["normal", "whisper", "shout", "cheerful", "calm", "tense", "sarcastic", "tender"],
+        "default": "normal",
         "required": false,
         "description": "Mat-TTS style"
       },
@@ -64,7 +72,9 @@
       },
       {
         "name": "ref_mode",
-        "type": "string",
+        "type": "enum",
+        "values": ["auto", "speaker_only", "always_ref"],
+        "default": "auto",
         "required": false,
         "description": "Mat-TTS ref_mode"
       }
@@ -73,7 +83,7 @@
   },
   "dependencies": [],
   "packages": [],
-  "ui": {"tags":["TTS"],"docs":[]},
+  "ui": {"tags":["TTS"],"docs":["docs/models/mat_tts_v3.md"]},
   "sources": [
     {
       "format": "safetensors",

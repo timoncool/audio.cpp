@@ -53,6 +53,7 @@ public:
         require_prepared("Mat-TTS");
         runtime::throw_if_cancelled(r);
         runtime::validate_spec_backed_request_options(r.options,r.option_arrays,*contract,"Mat-TTS");
+        if (!r.option_arrays.empty()) throw runtime::InvalidRequestError("Mat-TTS options must be scalar");
         if(!r.text_input || r.text_input->text.empty()) throw runtime::InvalidRequestError("Mat-TTS needs Russian text");
         auto opt=[&](const char * name,std::string fallback) {
             auto it=r.options.find(name);
@@ -65,6 +66,13 @@ public:
         auto mode=opt("ref_mode","auto");
         if(mode!="auto" && mode!="speaker_only" && mode!="always_ref")
             throw runtime::InvalidRequestError("Mat-TTS: supported ref_mode: auto, speaker_only, always_ref");
+        auto mood=opt("emotion","neutral"),style=opt("style","normal");
+        emotion em;
+        try {
+            em=condition(mood,style,1.f);
+        } catch (const std::invalid_argument & error) {
+            throw runtime::InvalidRequestError(error.what());
+        }
         auto & model=assets_->model;
         auto & exec=execution_context();
         context env{model,std::max(1,exec.config().threads),r.cancel_flag.get(),gpu.get(),gpu?&policy:nullptr};
@@ -81,8 +89,6 @@ public:
             }
         } else if(spec.task!=runtime::VoiceTaskKind::Tts)
             throw runtime::InvalidRequestError("Mat-TTS clone requires voice_ref");
-        auto mood=opt("emotion","neutral"),style=opt("style","normal");
-        auto em=condition(mood,style,1.f);
         auto prev=opt("prev_text","");
         std::vector<int> previous;
         if(!prev.empty()) previous=phonemize_ru(front.stress(prev)).ids;
@@ -106,6 +112,7 @@ public:
                 runtime::StreamEvent event;
                 event.audio_output=runtime::AudioBuffer{24000,1,pcm};
                 stream_event_sink()(event);
+                runtime::throw_if_cancelled(r);
             }
             samples.samples.insert(samples.samples.end(),pcm.begin(),pcm.end());
             previous=std::move(ids);

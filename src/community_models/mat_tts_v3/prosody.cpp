@@ -1,10 +1,11 @@
 #include "engine/community_models/mat_tts_v3/ops.h"
+#include "engine/framework/runtime/session.h"
 #include <numeric>
 
 namespace engine::mat_tts_v3 {
 void context::check() const {
     if (threads < 1 || threads > GGML_MAX_N_THREADS) throw std::invalid_argument("Mat-TTS: threads");
-    if (cancelled && cancelled->load()) throw std::runtime_error("Mat-TTS: cancelled");
+    if (cancelled && cancelled->load()) throw runtime::TaskCancelled();
 }
 
 static void validate(const std::vector<int> & ids) {

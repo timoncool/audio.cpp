@@ -8,6 +8,24 @@ include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
 set(MAT_TTS_V3_GGUF "" CACHE FILEPATH "Mat-TTS v3 GGUF for local parity tests")
 set(MAT_TTS_V3_WEIGHTS "" CACHE PATH "Original Mat-TTS v3 weights directory")
 set(MAT_TTS_V3_PACKAGE "" CACHE PATH "Native Mat-TTS package with RUAccent and CAM++")
+add_executable(mat_tts_v3_server_probe tests/mat_tts_v3/server_probe.cpp)
+target_include_directories(mat_tts_v3_server_probe PRIVATE include)
+target_link_libraries(mat_tts_v3_server_probe PRIVATE engine_runtime ggml)
+if (MSVC)
+    target_compile_options(mat_tts_v3_server_probe PRIVATE /utf-8)
+endif()
+if (NOT "mat_tts_v3" IN_LIST AUDIOCPP_LINKED_MODELS)
+    target_sources(mat_tts_v3_server_probe PRIVATE
+        src/community_models/mat_tts_v3/phonemes.cpp
+        src/community_models/mat_tts_v3/weights.cpp
+        src/community_models/mat_tts_v3/prosody.cpp
+        src/community_models/mat_tts_v3/ncm.cpp
+        src/community_models/mat_tts_v3/cfm.cpp)
+elseif (MAT_TTS_V3_PACKAGE)
+    target_compile_definitions(mat_tts_v3_server_probe PRIVATE MAT_TTS_SERVER_INFERENCE)
+endif()
+add_test(NAME mat_tts_v3_server_probe COMMAND mat_tts_v3_server_probe "${MAT_TTS_V3_PACKAGE}")
+set_tests_properties(mat_tts_v3_server_probe PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 if (MAT_TTS_V3_PACKAGE AND MAT_TTS_ORT_INCLUDE)
     add_executable(mat_tts_v3_clone_probe tests/mat_tts_v3/clone_probe.cpp
         src/community_models/mat_tts_v3/frontend.cpp)
