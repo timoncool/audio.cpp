@@ -3,6 +3,16 @@
 
 include("${CMAKE_CURRENT_LIST_DIR}/amphionlive.cmake")
 
+get_target_property(eng_profiles_sources audiocpp_server SOURCES)
+list(REMOVE_ITEM eng_profiles_sources app/server/main.cpp)
+add_executable(eng_profiles_contract tests/eng_profiles/contract.cpp ${eng_profiles_sources})
+target_include_directories(eng_profiles_contract PRIVATE app/server $<TARGET_PROPERTY:audiocpp_server,INCLUDE_DIRECTORIES>)
+target_compile_definitions(eng_profiles_contract PRIVATE $<TARGET_PROPERTY:audiocpp_server,COMPILE_DEFINITIONS>)
+target_link_libraries(eng_profiles_contract PRIVATE $<TARGET_PROPERTY:audiocpp_server,LINK_LIBRARIES>)
+audiocpp_use_utf8_codepage(eng_profiles_contract)
+add_test(NAME eng_profiles_contract COMMAND eng_profiles_contract)
+set_tests_properties(eng_profiles_contract PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # Offline parity probes; do not register a synthesis engine until the
 # complete native pipeline is available.
 add_executable(eng_lang_contract tests/eng_lang/contract.cpp)

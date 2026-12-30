@@ -382,6 +382,32 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions \
 
 `file` and `model` are required; `language` is optional. Uploaded WAV bytes are decoded in memory and are not written to a temporary file. In builds configured with `-DAUDIOCPP_BUILD_SERVER_FRONTENDS=ON -DAUDIOCPP_SERVER_FRONTENDS_DIR=external/audio.cpp-server-frontends -DAUDIOCPP_SERVER_FRONTEND_MODULES=audio_decode`, the frontend also accepts MP3 and FLAC input for this route, decodes it to a temporary WAV, and forwards that normalized request to the same core transcription handler.
 
+Pass model request parameters as `options` (JSON object, multipart field containing a JSON object,
+or URL-encoded JSON on `/live`). Use `prompt` or `text` for recognition context, not both.
+For example, with a registered Cohere Nano model:
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=nano -F file=@input.wav \
+  -F language=en -F 'options={"hotwords":["New York","Kyiv"],"hotwords_score":3,"return_timestamps":true}'
+```
+
+| Profile / family | Input and mode | Language, dictionary and time |
+| --- | --- | --- |
+| Cohere Transcribe 2.0 / Nano (`cohere_asr2`, not `cohere_asr`) | WAV offline or streaming, live PCM; forced alignment offline only | `language` code or auto; `transcript_mode` verbatim/clean; ASR `hotwords` comma-separated or JSON string list (up to 512), `hotwords_score` 0–10. Optional `return_timestamps`; streaming partial interval `streaming_partial_interval_sec` 0 or 0.02–5. |
+| GigaAM v4 / Multilingual (`gigaam_asr`) | Offline; streaming only on checkpoints with streaming contexts | Only Multilingual-v2 uses language embeddings (e.g. `ru-en`); v4 does not force a language. No hotwords. `return_timestamps` uses token emission frames. `endpoint_silence_ms` is streaming-only; `future_context_ms` is a session setting, not a request option. |
+| Nemotron (`nemotron_asr`) | Offline or streaming; live mono 16 kHz PCM | Language prompt dictionary, not hotword biasing. `lookahead_tokens` must be in checkpoint metadata (published values 0, 3, 6, 13); `return_timestamps` is advisory. |
+| Parakeet-TDT 0.6B v3 (`parakeet_tdt`) | Offline or buffered streaming | Automatic language detection, no forced language, hotwords or configurable lookahead. Word timestamps are always returned by the decoder. |
+| Phonon-2 (`phonon2_asr`) | Offline or phrase-based streaming | English, no language selection. Up to 25 hotwords, `hotwords_score` 0–100. Word timestamps are always returned by the decoder. |
+| Smart Turn v3.2 (`smart_turn`) | Offline mono 16 kHz via `/v1/tasks/run`, not transcription | `threshold` 0–1; `smart_turn.v1` returns probability and complete, no language or words. |
+
+SAVA is not a Smart Turn alias: it needs its own verified input preprocessing, checkpoint loader,
+inference and output schema. Neither buffered Parakeet-TDT nor Nemotron establishes support for Unified
+0.6B: verify the encoder context/cache layout, decoder and tokenizer, and all six latency configurations
+against that checkpoint before registering it. No SAVA or Unified mapping is provided here.
+
+Plain transcription keeps its text and timing format. For words use `/details` (or `/live/details`);
+divide sample offsets by the returned input sample rate. Dictionary and language options are per request.
+
 For streaming-capable ASR models configured with `mode: "streaming"`, pass `stream=true` to receive OpenAI-style transcription SSE:
 
 ```bash

@@ -26,7 +26,10 @@
 #include "engine/framework/model_spec/options.h"
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/runtime/errors.h"
+#include "engine/framework/runtime/options.h"
+#include "engine/framework/io/text.h"
 #include "engine/framework/runtime/registry.h"
+#include "engine/framework/text/language.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +54,135 @@
 #include <utility>
 
 namespace minitts::server {
+
+static void validate_transcription_options(const engine::io::json::Value & options, const std::string & language) {
+    using engine::runtime::InvalidRequestError;
+    if (!options.is_object()) throw InvalidRequestError("options must be a JSON object");
+    if (const auto * hint = options.find("language")) {
+        if (!hint->is_string()) throw InvalidRequestError("language must be a string");
+        if (!language.empty() && language != hint->as_string())
+            throw InvalidRequestError("conflicting transcription languages");
+    }
+    if (const auto * terms = options.find("hotwords"); terms && !terms->is_string()) {
+        if (!terms->is_array()) throw InvalidRequestError("hotwords must be a string or list of strings");
+        for (const auto & term : terms->as_array())
+            if (!term.is_string()) throw InvalidRequestError("hotwords entries must be strings");
+    }
+}
+
+engine::runtime::TaskRequest build_profile_transcription_request(
+    const engine::io::json::Value & body, const std::filesystem::path & base,
+    bool accepts_language, const std::string * upload) {
+    using engine::runtime::InvalidRequestError;
+    const auto * language = body.find("language");
+    if (language && !language->is_string()) throw InvalidRequestError("language must be a string");
+    if (const auto * options = body.find("options"))
+        validate_transcription_options(*options, language ? language->as_string() : "");
+    auto request = build_openai_transcription_request(body, base, accepts_language, upload);
+    if (const auto * prompt = body.find("prompt")) {
+        if (body.find("text")) throw InvalidRequestError("send either prompt or text");
+        if (!prompt->is_string()) throw InvalidRequestError("prompt must be a string");
+        if (!request.text_input) request.text_input.emplace();
+        request.text_input->text = prompt->as_string();
+    }
+    return request;
+}
+
+void validate_speech_profile(const std::string & family, engine::runtime::RunMode mode,
+                             const engine::runtime::CapabilitySet & capabilities,
+                             const engine::runtime::TaskRequest & request) {
+    using namespace engine::runtime;
+    const auto & options = request.options;
+    const bool streaming = mode == RunMode::Streaming;
+    if (family == "smart_turn") {
+        if (!request.audio_input || request.audio_input->sample_rate != 16000 || request.audio_input->channels != 1)
+            throw InvalidRequestError("Smart Turn requires 16000 Hz mono audio");
+        if (streaming || request.text_input || options.count("language") || options.count("return_timestamps"))
+            throw InvalidRequestError("Smart Turn accepts only offline audio and threshold");
+        const float threshold = parse_finite_float_option(options, {"threshold"}).value_or(0.5f);
+        if (threshold < 0 || threshold > 1)
+            throw InvalidRequestError("Smart Turn threshold must be between 0 and 1");
+        return;
+    }
+    if (family != "cohere_asr2" && family != "gigaam_asr" && family != "nemotron_asr" &&
+        family != "parakeet_tdt" && family != "phonon2_asr") return;
+    if (const auto value = find_option(options, {"return_timestamps"}))
+        (void)parse_bool_option(*value, "return_timestamps");
+    if (family == "cohere_asr2" || family == "phonon2_asr") {
+        const float limit = family == "cohere_asr2" ? 10.0f : 100.0f;
+        if (const auto score = parse_finite_float_option(options, {"hotwords_score"});
+            score && (*score < 0 || *score > limit))
+            throw InvalidRequestError(family + " hotwords_score is outside the supported range");
+    } else if (options.count("hotwords") || request.option_arrays.count("hotwords") || options.count("hotwords_score")) {
+        throw InvalidRequestError(family + " does not support hotwords");
+    }
+    if (family == "cohere_asr2") {
+        if (const auto language = find_option(options, {"language"}); language && !language->empty() &&
+            *language != "auto" && engine::text::language_index(capabilities.languages, *language) < 0)
+            throw InvalidRequestError("Unsupported Cohere Transcribe 2.0 language: " + *language);
+        if (const auto transcript = find_option(options, {"transcript_mode"});
+            transcript && *transcript != "clean" && *transcript != "verbatim")
+            throw InvalidRequestError("Cohere transcript_mode must be clean or verbatim");
+        if (const auto seconds = parse_finite_float_option(options, {"audio_chunk_duration_sec"});
+            seconds && (*seconds < 0.04f || *seconds > 35))
+            throw InvalidRequestError("Cohere audio_chunk_duration_sec must be between 0.04 and 35");
+        if (const auto tokens = parse_i64_option(options, {"max_tokens"}); tokens && (*tokens < 1 || *tokens > 4090))
+            throw InvalidRequestError("Cohere max_tokens must be between 1 and 4090");
+        if (const auto beams = parse_i64_option(options, {"num_beams"}); beams && *beams < 1)
+            throw InvalidRequestError("Cohere num_beams must be positive");
+        if (const auto interval = parse_finite_float_option(options, {"streaming_partial_interval_sec"})) {
+            if (!streaming || (*interval != 0 && (*interval < 0.02f || *interval > 5)))
+                throw InvalidRequestError("streaming_partial_interval_sec requires streaming and zero or 0.02 to 5 seconds");
+        }
+        return;
+    }
+    if (streaming && (options.count("audio_chunk_mode") || options.count("audio_chunk_duration_sec")))
+        throw InvalidRequestError(family + " audio chunk options require offline mode");
+    if (family == "parakeet_tdt" || family == "phonon2_asr") {
+        if (options.count("language") || (request.text_input && !request.text_input->language.empty()))
+            throw InvalidRequestError(family + " does not support explicit language selection");
+        if (family == "parakeet_tdt" && request.text_input && !request.text_input->text.empty())
+            throw InvalidRequestError("Parakeet TDT does not support prompt biasing");
+        return;
+    }
+    if (request.text_input && !request.text_input->text.empty())
+        throw InvalidRequestError(family + " does not support prompt biasing");
+    if (family == "nemotron_asr") {
+        if (const auto language = find_option(options, {"language"}); language && !language->empty()) {
+            const auto & locales = capabilities.languages;
+            const bool bare = language->find('-') == std::string::npos;
+            const auto prefix = *language + "-";
+            if (std::none_of(locales.begin(), locales.end(), [&](const std::string & locale) {
+                    return locale == *language || (bare && locale.rfind(prefix, 0) == 0);
+                }))
+                throw InvalidRequestError("Nemotron ASR unsupported language prompt: " + *language);
+        }
+        if (const auto lookahead = parse_i64_option(options, {"lookahead_tokens"}); lookahead && *lookahead < 0)
+            throw InvalidRequestError("Nemotron lookahead_tokens must be non-negative");
+        if (const auto chunk = find_option(options, {"audio_chunk_mode"});
+            chunk && *chunk != "auto" && *chunk != "quiet_energy" && *chunk != "fixed" && *chunk != "none")
+            throw InvalidRequestError("Nemotron audio_chunk_mode must be auto, quiet_energy, fixed or none");
+        if (const auto value = find_option(options, {"streaming"}); value && parse_bool_option(*value, "streaming") != streaming)
+            throw InvalidRequestError("Nemotron streaming option conflicts with session mode");
+        return;
+    }
+    if (const auto silence = parse_i64_option(options, {"endpoint_silence_ms"}); silence && (!streaming || *silence < 0))
+        throw InvalidRequestError("GigaAM endpoint_silence_ms requires streaming and a non-negative integer");
+    if (const auto hint = find_option(options, {"language"})) {
+        auto language = engine::io::trim_ascii_whitespace(*hint);
+        if (language.empty() || language.back() == '-')
+            throw InvalidRequestError("Invalid GigaAM language hint");
+        std::istringstream tags(language);
+        for (std::string tag; std::getline(tags, tag, '-');) {
+            tag = engine::io::trim_ascii_whitespace(tag);
+            std::transform(tag.begin(), tag.end(), tag.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (tag == "kz") tag = "kk";
+            if (tag != "auto" && engine::text::language_index(capabilities.languages, tag) < 0)
+                throw InvalidRequestError("Unsupported GigaAM language for loaded model: " + tag);
+        }
+    }
+}
+
 namespace {
 
 using engine::io::json::Value;
@@ -924,6 +1056,7 @@ ServerState::TimedTaskResult ServerState::run_model(
     {
         const CancelRunOnDisconnect cancellation;
         try {
+            validate_speech_profile(model.config.family, model.task.mode, model.model->capabilities(), request);
             model.session->prepare(engine::runtime::build_preparation_request(request));
             result = model.offline->run(request);
         } catch (...) {
@@ -965,6 +1098,7 @@ ServerState::TimedTaskResult ServerState::run_streaming_model_impl(
         throw std::runtime_error("configured model does not provide streaming execution: " + model.config.id);
     }
     const auto started = Clock::now();
+    validate_speech_profile(model.config.family, model.task.mode, model.model->capabilities(), request);
     model.session->prepare(engine::runtime::build_preparation_request(request));
     TimedTaskResult timed_result;
     const bool diarization = model.task.task == engine::runtime::VoiceTaskKind::Diarization;
@@ -1444,7 +1578,7 @@ HttpResponse ServerState::handle_transcription_json(const std::string & body_tex
     auto & model = require_model(body);
     const auto request = apply_default_request_options(
         model.config.default_request_options,
-        build_openai_transcription_request(body, request_base_, model.accepts_language));
+        build_profile_transcription_request(body, request_base_, model.accepts_language, nullptr));
     const auto busy_timeout_ms = parse_busy_timeout_override(body);
     if (bool_field(body, "stream", false)) {
         if (detail) {
@@ -1481,7 +1615,8 @@ HttpResponse ServerState::handle_transcription_multipart(
     std::string prompt;
     std::optional<int> busy_timeout_ms;
     bool stream = false;
-    std::optional<std::string> detail_options;
+    bool has_prompt = false;
+    std::optional<std::string> options;
     std::optional<std::string> chunking_strategy;
     for (const auto & part : parts) {
         if (part.name == "file") {
@@ -1491,6 +1626,8 @@ HttpResponse ServerState::handle_transcription_multipart(
         } else if (part.name == "language") {
             language = part.data;
         } else if (part.name == "prompt" || part.name == "text") {
+            if (has_prompt) throw engine::runtime::InvalidRequestError("send only one prompt or text field");
+            has_prompt = true;
             // Recognition-context biasing. "prompt" is the OpenAI
             // transcription field name; "text" matches the JSON request
             // builder, which already forwards it to request.text_input.
@@ -1504,9 +1641,10 @@ HttpResponse ServerState::handle_transcription_multipart(
             if (*busy_timeout_ms < 0) {
                 throw std::runtime_error("busy_timeout_ms must be >= 0 (0 means no client-side bound)");
             }
-        } else if (detail && part.name == "options") {
+        } else if (part.name == "options") {
             // Model request options as a JSON object, as on /v1/batches/transcriptions.
-            detail_options = part.data;
+            if (options) throw engine::runtime::InvalidRequestError("duplicate options field");
+            options = part.data;
         } else if (detail && part.name == "chunking_strategy") {
             // Read on details streams only; a non-streaming /details request ignores it, as it always has.
             chunking_strategy = part.data;
@@ -1549,16 +1687,16 @@ HttpResponse ServerState::handle_transcription_multipart(
     if (!prompt.empty()) {
         fields.emplace("text", engine::io::json::Value::make_string(prompt));
     }
-    if (detail && detail_options.has_value()) {
+    if (options.has_value()) {
         // Part of the request like a JSON body's options, so configured defaults and random seed (-1) resolution apply.
-        fields.emplace("options", detail_options_object(*detail_options));
+        fields.emplace("options", detail_options_object(*options));
     }
     const auto body = engine::io::json::Value::make_object(std::move(fields));
 
     auto & model = require_model(body);
     const auto request = apply_default_request_options(
         model.config.default_request_options,
-        build_openai_transcription_request(
+        build_profile_transcription_request(
             body, request_base_, model.accepts_language, &file_part->data));
     if (stream && detail) {
         auto detail_request = request;
@@ -1712,6 +1850,7 @@ HttpResponse ServerState::handle_batch_transcriptions_multipart(
 
         double total_audio_duration_ms = 0.0;
         for (const auto & request : requests) {
+            validate_speech_profile(model_ptr->config.family, model_ptr->task.mode, model_ptr->model->capabilities(), request);
             total_audio_duration_ms += audio_duration_ms(*request.audio_input);
         }
         const auto started = Clock::now();
@@ -1761,6 +1900,11 @@ HttpResponse ServerState::run_transcription(
     const engine::runtime::TaskRequest & request,
     std::optional<int> busy_timeout_ms,
     bool detail) {
+    {
+        std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+        if (model.task.task == engine::runtime::VoiceTaskKind::TurnDetection)
+            throw engine::runtime::InvalidRequestError("Turn detection requires /v1/tasks/run, not transcription");
+    }
     const auto timed_result = model_run_mode(model) == engine::runtime::RunMode::Streaming
         ? run_streaming_model(model, request, {}, busy_timeout_ms)
         : run_model(model, request, busy_timeout_ms);
@@ -2260,15 +2404,14 @@ HttpResponse ServerState::handle_transcription_live(const HttpRequest & request,
         if (!language.empty() || !prompt.empty()) {
             task_request.text_input = engine::runtime::Transcript{prompt, language};
         }
-        if (detail) {
-            // /live/details: model request options and OpenAI's chunking_strategy, both URL-encoded JSON;
-            // before the configured defaults, which also resolve a random seed (-1).
-            if (const std::string raw = decoded_query_param(request.query, "options"); !raw.empty()) {
-                const auto option_fields = detail_options_object(raw);
-                for (const auto & [key, value] : options_from_object(&option_fields)) {
-                    task_request.options[key] = value;
-                }
+        if (const std::string raw = decoded_query_param(request.query, "options"); !raw.empty()) {
+            const auto option_fields = detail_options_object(raw);
+            validate_transcription_options(option_fields, language);
+            for (const auto & [key, value] : options_from_object(&option_fields)) {
+                task_request.options[key] = value;
             }
+        }
+        if (detail) {
             for (const auto & [key, value] : chunking_strategy_options(decoded_query_param(request.query, "chunking_strategy"))) {
                 task_request.options[key] = value;
             }
@@ -2477,6 +2620,7 @@ HttpResponse ServerState::handle_generic_batch(const std::string & body_text) {
         double total_audio_duration_ms = 0.0;
         bool all_requests_have_audio = true;
         for (const auto & request : requests) {
+            validate_speech_profile(model_ptr->config.family, model_ptr->task.mode, model_ptr->model->capabilities(), request);
             if (!request.audio_input.has_value()) {
                 all_requests_have_audio = false;
                 break;

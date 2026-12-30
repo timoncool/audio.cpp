@@ -378,7 +378,7 @@ int64_t NemotronASRSessionBase::prompt_id_for_request(const runtime::TaskRequest
             return dictionary.at(*locale);
         }
     }
-    throw std::runtime_error("Nemotron ASR unsupported language prompt: " + language);
+    throw runtime::InvalidRequestError("Nemotron ASR unsupported language prompt: " + language);
 }
 
 int64_t NemotronASRSessionBase::lookahead_for_options(const std::unordered_map<std::string, std::string> & options) const {
@@ -390,7 +390,7 @@ int64_t NemotronASRSessionBase::lookahead_for_options(const std::unordered_map<s
             assets_->config.encoder.supported_lookahead_tokens.begin(),
             assets_->config.encoder.supported_lookahead_tokens.end(),
             lookahead) == assets_->config.encoder.supported_lookahead_tokens.end()) {
-        throw std::runtime_error("Nemotron ASR unsupported lookahead_tokens value");
+        throw runtime::InvalidRequestError("Nemotron ASR unsupported lookahead_tokens value");
     }
     return lookahead;
 }
@@ -421,6 +421,8 @@ runtime::TaskResult NemotronASROfflineSession::run(const runtime::TaskRequest & 
     const auto wall_start = Clock::now();
     const auto config_start = Clock::now();
     const int64_t prompt_id = prompt_id_for_request(request);
+    const auto language = runtime::find_option(request.options, {"language"}).value_or(
+        request.text_input ? request.text_input->language : "");
     const int64_t lookahead = lookahead_for_options(request.options);
     const auto decode_options = decode_options_for_request(request);
     const auto streaming_option = runtime::find_option(request.options, {"streaming"});
@@ -445,7 +447,7 @@ runtime::TaskResult NemotronASROfflineSession::run(const runtime::TaskRequest & 
             streams.push_audio(std::move(waveform));
             streams.process(true);
             runtime::TaskResult result;
-            result.text_output = runtime::Transcript{"", request.text_input.has_value() ? request.text_input->language : ""};
+            result.text_output = runtime::Transcript{"", language};
             attach_speaker_outputs(result, streams.segments().segments(), true, request.audio_input->sample_rate);
             debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
             return result;
@@ -497,10 +499,6 @@ runtime::TaskResult NemotronASROfflineSession::run(const runtime::TaskRequest & 
             engine::debug::elapsed_ms(release_start, Clock::now()));
     }
 
-    std::string language;
-    if (request.text_input.has_value()) {
-        language = request.text_input->language;
-    }
     runtime::TaskResult result;
     result.text_output = runtime::Transcript{decoded.text, language};
     result.word_timestamps = std::move(words);
@@ -633,6 +631,8 @@ void NemotronASRStreamingSession::reset() {
         throw std::runtime_error("Nemotron ASR reset called on non-streaming session");
     }
     cache().erase(kStreamCancellation);
+    streaming_options_.clear();
+    streaming_language_.clear();
     streaming_waveform_.clear();
     streaming_waveform_base_ = 0;
     received_samples_ = 0;

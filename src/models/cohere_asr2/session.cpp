@@ -41,7 +41,7 @@ public:
         return policy;
     }
     void prepare(const runtime::SessionPreparationRequest & request) override {
-        runtime::validate_spec_backed_request_options(request.options, *contract_, "Cohere Transcribe 2.0");
+        runtime::validate_spec_backed_request_options(request.options, request.option_arrays, *contract_, "Cohere Transcribe 2.0");
         mark_prepared();
     }
     struct Request {
@@ -62,9 +62,12 @@ public:
         io::json::Value::Array unaligned_words;
 
         Request(Session & owner, const runtime::TaskRequest & input) : session(owner), request(input) {
-            runtime::validate_spec_backed_request_options(request.options, *session.contract_, "Cohere Transcribe 2.0");
+            runtime::validate_spec_backed_request_options(request.options, request.option_arrays, *session.contract_, "Cohere Transcribe 2.0");
             if (!request.audio_input) throw std::runtime_error("Cohere Transcribe 2.0 requires audio input");
             forced = session.task_ == runtime::VoiceTaskKind::Alignment;
+            if (forced && (request.options.count("hotwords") || request.option_arrays.count("hotwords") ||
+                           request.options.count("hotwords_score")))
+                throw runtime::InvalidRequestError("Cohere forced alignment does not support hotwords");
             if (forced && (!request.text_input || request.text_input->text.empty()))
                 throw std::runtime_error("Cohere forced alignment requires transcript text");
             timestamps = forced || runtime::parse_bool_option(
@@ -75,7 +78,7 @@ public:
             const auto & supported_languages = session.contract_->capabilities.languages;
             if (!language.empty() && language != "auto" &&
                 text::language_index(supported_languages, language) < 0)
-                throw std::runtime_error("Unsupported Cohere Transcribe 2.0 language: " + language);
+                throw runtime::InvalidRequestError("Unsupported Cohere Transcribe 2.0 language: " + language);
             const auto mode = runtime::find_option(request.options, {"transcript_mode"}).value_or("verbatim");
             prompt = session.assets_->prompt(language, mode);
             const auto & source = *request.audio_input;
@@ -265,7 +268,7 @@ private:
     }
     void begin_stream(const runtime::TaskRequest & request) override {
         require_prepared("Cohere Transcribe 2.0 start_stream");
-        runtime::validate_spec_backed_request_options(request.options, *contract_, "Cohere Transcribe 2.0");
+        runtime::validate_spec_backed_request_options(request.options, request.option_arrays, *contract_, "Cohere Transcribe 2.0");
         stream_request_.options = request.options;
         stream_request_.option_arrays = request.option_arrays;
         stream_request_.text_input = request.text_input;
