@@ -4367,6 +4367,26 @@ add_executable(audiocpp_server
 )
 
 target_link_libraries(audiocpp_server PRIVATE engine_runtime ggml)
+set(MAT_TTS_SERVER_BACKEND "" CACHE STRING "Require Mat-TTS server packaging for cpu, cuda or metal")
+if (MAT_TTS_SERVER_BACKEND)
+    if (NOT "mat_tts_v3" IN_LIST AUDIOCPP_ENABLED_MODELS OR
+        NOT EXISTS "${MAT_TTS_ORT_INCLUDE}/onnxruntime_cxx_api.h")
+        message(FATAL_ERROR "Mat-TTS packaging requires mat_tts_v3 and MAT_TTS_ORT_INCLUDE")
+    endif()
+    if (NOT MAT_TTS_SERVER_BACKEND MATCHES "^(cpu|cuda|metal)$" OR
+        NOT ",${AUDIOCPP_BUILD_BACKENDS}," MATCHES ",${MAT_TTS_SERVER_BACKEND},")
+        message(FATAL_ERROR "Required Mat-TTS server backend unavailable: ${MAT_TTS_SERVER_BACKEND}")
+    endif()
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --verify HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE mat_source_sha OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+    if (NOT mat_source_sha MATCHES "^${AUDIOCPP_GIT_SHA}[0-9a-f]+$")
+        message(FATAL_ERROR "Missing or inconsistent Mat-TTS source SHA")
+    endif()
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mat-server.txt"
+        CONTENT "mat_tts_v3 ${mat_source_sha} ${MAT_TTS_SERVER_BACKEND}\n")
+endif()
 audiocpp_use_utf8_codepage(audiocpp_server)
 if(AUDIOCPP_STATIC_ESPEAK)
     audiocpp_stage_espeak(audiocpp_server)

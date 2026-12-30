@@ -26,6 +26,20 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Verify Mat-TTS runtime and source
+        env:
+          ORT_SHA256: ${{ vars.ORT_OSX_ARM64_1_20_1_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ORT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          source_sha=$(git rev-parse --verify HEAD)
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz -o ort.tgz
+          echo "$ORT_SHA256  ort.tgz" | shasum -a 256 -c -
+          mkdir ort
+          tar -xzf ort.tgz --strip-components=1 -C ort
+          test -s ort/lib/libonnxruntime.dylib
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -33,17 +47,24 @@ jobs:
             -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_VULKAN=OFF -DGGML_METAL=ON -DENGINE_ENABLE_METAL=ON \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF \
             -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF \
+            -DMAT_TTS_ORT_INCLUDE="$PWD/ort/include" -DMAT_TTS_SERVER_BACKEND=metal \
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF -DAUDIOCPP_USE_SYSTEM_OPENSSL=OFF \
             "-DAUDIOCPP_VERSION=${TAG#server-}" -DAUDIOCPP_MODEL_SET=full
       - name: Build
         run: cmake --build build --config Release --parallel "$(sysctl -n hw.logicalcpu)" --target audiocpp_server
       - name: Package
         run: |
-          mkdir -p dist
-          exe=$(find build -name audiocpp_server -type f -perm -u+x | head -1)
+          set -euo pipefail
+          mkdir dist
+          exe=$(find build -name audiocpp_server -type f -perm -u+x)
+          test -x "$exe"
           cp "$exe" dist/
-          find build/bin -maxdepth 1 -name '*.dylib' -exec cp -P {} dist/ \; 2>/dev/null || true
-          cp LICENSE dist/
+          for lib in build/bin/*.dylib; do
+            if [ -e "$lib" ]; then cp -L "$lib" dist/; fi
+          done
+          cp -L ort/lib/libonnxruntime.dylib dist/
+          cp ort/LICENSE dist/LICENSE-onnxruntime
+          cp ort/ThirdPartyNotices.txt LICENSE build/mat-server.txt dist/
           for bin in dist/audiocpp_server dist/*.dylib; do
             [ -e "$bin" ] || continue
             lipo -verify_arch arm64 "$bin"
@@ -59,6 +80,10 @@ jobs:
           [ "$version" = "audio.cpp ${TAG#server-}" ] || { echo "the program says '$version', not 'audio.cpp ${TAG#server-}'"; exit 1; }
           name=audiocpp-server-macos-arm64-metal.tar.gz
           tar -czf "$name" -C dist .
+          python3 -I -B tests/mat_tts_v3/package_check.py "$name" \
+            --platform macos --arch arm64 --backend metal --source-sha "$SOURCE_SHA" \
+            --executable-sha256 "$(shasum -a 256 "$exe" | cut -d ' ' -f1)" \
+            --ort-sha256 "$(shasum -a 256 ort/lib/libonnxruntime.dylib | cut -d ' ' -f1)"
           shasum -a 256 "$name"; stat -f '%z %N' "$name"
       - name: Attach to the release
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
