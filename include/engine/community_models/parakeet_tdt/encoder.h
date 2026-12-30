@@ -14,6 +14,23 @@
 
 namespace engine::community_models::parakeet_tdt {
 
+struct UnifiedLocalAttention {
+    static constexpr int64_t radius = 256;
+    static constexpr int64_t tile = 128;
+    static constexpr int64_t keys = tile + 2 * radius;
+    static constexpr int64_t position_frames = tile + radius;
+    static constexpr int64_t shift_offset = position_frames - 1 - radius;
+    static_assert(radius % tile == 0);
+
+    static constexpr int64_t first_key(int64_t query) {
+        return query - query % tile - radius;
+    }
+
+    static constexpr bool visible(int64_t query, int64_t key, int64_t valid) {
+        return key >= 0 && key < valid && key >= query - radius && key <= query + radius;
+    }
+};
+
 struct ParakeetEncodedAudio {
     std::vector<float> values;
     int64_t frames = 0;
@@ -41,7 +58,8 @@ engine::core::TensorValue build_encoder_layer(
     int64_t intermediate_size,
     int64_t heads,
     int64_t conv_kernel,
-    bool use_flash_attention = false);
+    bool use_flash_attention = false,
+    bool local_attention = false);
 
 class ParakeetFastConformerEncoderRuntime {
 public:
@@ -53,11 +71,11 @@ public:
         bool use_flash_attention = false);
     ~ParakeetFastConformerEncoderRuntime();
 
-    void prepare_capacity(int64_t input_frames, int64_t feature_dim);
+    void prepare_capacity(int64_t input_frames, int64_t feature_dim, bool local_attention = false);
     void release_offline_graph();
 
     ParakeetEncodedAudio encode(
-        const ParakeetFrontendFeatures & features);
+        const ParakeetFrontendFeatures & features, bool local_attention = false);
 
 private:
     struct Graph;
@@ -71,7 +89,7 @@ private:
     std::vector<int32_t> mask_scratch_;
     std::vector<float> attention_mask_scratch_;
 
-    void ensure_graph(int64_t input_frames, int64_t feature_dim);
+    void ensure_graph(int64_t input_frames, int64_t feature_dim, bool local_attention);
     modules::ConformerPositionCache positions_;
 };
 

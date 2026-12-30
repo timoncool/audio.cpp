@@ -21,6 +21,14 @@
 
 namespace engine::community_models::parakeet_tdt {
 
+inline constexpr int64_t kUnifiedFullSeconds = 120;
+
+inline bool unified_local_attention(const ParakeetConfig & config, bool automatic,
+                                    int64_t samples, int64_t threshold) {
+    return config.unified && automatic && samples > threshold &&
+           samples > kUnifiedFullSeconds * config.frontend.sample_rate;
+}
+
 std::shared_ptr<runtime::IVoiceModelLoader> make_parakeet_tdt_loader();
 std::shared_ptr<runtime::IVoiceModelLoader> make_phonon2_asr_loader();
 std::shared_ptr<runtime::IVoiceModelLoader> make_underdog_bark3_loader();

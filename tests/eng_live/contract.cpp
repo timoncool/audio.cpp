@@ -9,6 +9,7 @@
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/core/backend.h"
 #include "engine/community_models/parakeet_tdt/assets.h"
+#include "engine/community_models/parakeet_tdt/session.h"
 #include <cmath>
 #include <thread>
 #include <cstdlib>
@@ -355,6 +356,86 @@ void check_ultra(const char * path, const char * recording) {
     std::cout << "Ultra file, buffered streaming, reset, cancellation, native VAD: " << p.size() << " frames\n";
 }
 
+void check_unified_attention() {
+    using namespace engine::community_models::parakeet_tdt;
+    ParakeetConfig config;
+    config.unified = true;
+    constexpr int64_t limit = 120 * 16000;
+    for (int64_t samples : {limit - 1, limit, limit + 1}) {
+        if (unified_local_attention(config, true, samples, limit) != (samples > limit) ||
+            unified_local_attention(config, false, samples, limit) ||
+            unified_local_attention(config, true, samples, limit + 1))
+            throw std::runtime_error("Unified automatic attention threshold mismatch");
+    }
+    config.unified = false;
+    if (unified_local_attention(config, true, limit + 1, limit))
+        throw std::runtime_error("Non-Unified local attention");
+
+    using Window = UnifiedLocalAttention;
+    for (int64_t valid : {1500, 1535, 1536, 1537}) {
+        const auto padded = (valid / Window::tile + 1) * Window::tile;
+        for (int64_t row = 0; row < padded; ++row) {
+            int64_t count = 0;
+            for (int64_t col = 0; col < Window::keys; ++col) {
+                const auto key = Window::first_key(row) + col;
+                if (!Window::visible(row, key, valid)) continue;
+                const auto index = Window::shift_offset - row % Window::tile + col;
+                if (key < 0 || key >= valid || std::abs(row - key) > 256 ||
+                    Window::position_frames - 1 - index != row - key)
+                    throw std::runtime_error("Invalid Unified relative shift or key");
+                ++count;
+            }
+            if (!count || count != std::min(valid, row + 257) - std::max<int64_t>(0, row - 256))
+                throw std::runtime_error("Incomplete Unified local attention row");
+        }
+    }
+}
+
+void check_unified_long(const char * path, const char * recording) {
+    auto wav = audio::read_wav_f32(std::filesystem::u8path(recording));
+    constexpr int64_t rate = 16000;
+    const int64_t length = static_cast<int64_t>(wav.samples.size());
+    if (wav.channels != 1 || wav.sample_rate != rate || length <= 120 * rate)
+        throw std::runtime_error("Expected >120s mono 16 kHz speech with speech at both ends");
+    auto registry = runtime::make_default_registry();
+    runtime::ModelLoadRequest load;
+    load.model_path = std::filesystem::u8path(path);
+    load.family_hint = "parakeet_tdt";
+    auto model = registry.load(load);
+    runtime::SessionOptions options;
+    options.backend.type = core::BackendType::Cpu;
+    options.backend.threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    options.options["parakeet_tdt.require_unified"] = "true";
+    options.options["parakeet_tdt.offline_mode"] = "auto";
+    auto file = model->create_task_session({runtime::VoiceTaskKind::Asr, runtime::RunMode::Offline}, options);
+    auto & session = dynamic_cast<runtime::IOfflineVoiceTaskSession &>(*file);
+    runtime::TaskRequest request;
+    request.audio_input = runtime::AudioBuffer{wav.sample_rate, wav.channels, std::move(wav.samples)};
+    request.options["language"] = "auto";
+    request.options["audio_chunk_mode"] = "auto";
+    auto prepared = runtime::build_preparation_request(*request.audio_input);
+    prepared.options = request.options;
+    session.prepare(prepared);
+    for (int64_t samples : {length, 15 * rate}) {
+        request.audio_input->samples.resize(samples);
+        const auto result = session.run(request);
+        if (!result.text_output || result.text_output->text.empty() || result.word_timestamps.empty())
+            throw std::runtime_error("Missing Unified transcript after auto routing");
+        int64_t previous = 0;
+        for (const auto & word : result.word_timestamps) {
+            if (word.span.start_sample < previous || word.span.end_sample < word.span.start_sample ||
+                word.span.end_sample > samples)
+                throw std::runtime_error("Invalid Unified global word timestamp");
+            previous = word.span.start_sample;
+        }
+        if (result.word_timestamps.front().span.start_sample >= 15 * rate ||
+            result.word_timestamps.back().span.start_sample < samples - 15 * rate)
+            throw std::runtime_error("Missing Unified speech at recording boundary");
+        std::cout << "Unified auto " << samples << " samples, " << result.word_timestamps.size()
+                  << " words, last start " << previous << std::endl;
+    }
+}
+
 void check_unified_cursor() {
     community_models::parakeet_tdt::ParakeetConfig config;
     config.unified = true;
@@ -375,6 +456,7 @@ void check_unified_cursor() {
 
 int main(int argc, char ** argv) try {
     check_unified_cursor();
+    check_unified_attention();
     const auto assets = std::make_shared<NemotronASRAssets>();
     const NemotronFrontend frontend(assets);
     const auto & config = assets->config.frontend;
@@ -443,6 +525,8 @@ int main(int argc, char ** argv) try {
     const auto * ultra = std::getenv("SPEECH_ULTRA_GGUF");
     const auto * wav = std::getenv("SPEECH_ULTRA_WAV");
     const auto * unified = std::getenv("SPEECH_UNIFIED_GGUF");
+    const auto * long_wav = std::getenv("SPEECH_UNIFIED_LONG_WAV");
+    if (unified && long_wav) check_unified_long(unified, long_wav);
     if (const auto * v3 = std::getenv("SPEECH_V3_GGUF"); v3 && wav) check_vocabulary(v3, wav);
     if (unified && wav) check_unified(unified, wav);
     if (ultra && wav) check_ultra(ultra, wav);
@@ -453,7 +537,7 @@ int main(int argc, char ** argv) try {
     } else if (argc != 1) {
         throw std::runtime_error("expected: eng_live_contract [package speech.wav final_phrase | --compare-parakeet v3.gguf ultra.gguf]");
     } else {
-        if (!wav || (!ultra && !unified && !std::getenv("SPEECH_V3_GGUF")))
+        if (!(unified && long_wav) && (!wav || (!ultra && !unified && !std::getenv("SPEECH_V3_GGUF"))))
             std::cout << "Contract only; no model inference\n";
     }
     return 0;

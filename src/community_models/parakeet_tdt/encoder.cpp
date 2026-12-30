@@ -163,6 +163,55 @@ engine::core::TensorValue relative_shift_view(
         GGML_TYPE_F32);
 }
 
+core::TensorValue local_context(core::ModuleBuildContext & ctx,
+    ggml_tensor * query, ggml_tensor * relative_query, ggml_tensor * key,
+    ggml_tensor * value, ggml_tensor * positions, ggml_tensor * mask, float scale) {
+    using Window = UnifiedLocalAttention;
+    constexpr auto tile = Window::tile;
+    constexpr auto radius = Window::radius;
+    constexpr auto keys = Window::keys;
+    const auto dim = query->ne[0];
+    const auto frames = query->ne[1];
+    const auto heads = query->ne[2];
+    if (positions->ne[1] != 2 * Window::position_frames - 1)
+        throw std::runtime_error("Invalid Unified local relative position table");
+    const auto blocks = (frames + tile - 1) / tile;
+    const int tail = static_cast<int>(blocks * tile - frames);
+    auto * g = ctx.ggml;
+    auto padded = [&](ggml_tensor * input, int halo) {
+        auto * data = ggml_cont(g, input);
+        return halo || tail ? ggml_pad_ext(g, data, 0, 0, halo, halo + tail, 0, 0, 0, 0) : data;
+    };
+    auto tiles = [&](ggml_tensor * data, int64_t offset) {
+        return ggml_view_4d(g, data, dim, tile, heads, blocks,
+            data->nb[1], data->nb[2], tile * data->nb[1], offset * data->nb[1]);
+    };
+    // A single overlapping view would have more logical bytes than its ggml backing tensor.
+    auto neighborhoods = [&](ggml_tensor * input) {
+        auto * data = padded(input, radius);
+        auto * windows = ggml_cont(g, tiles(data, 0));
+        for (int64_t offset = tile; offset < keys; offset += tile)
+            windows = ggml_concat(g, windows, ggml_cont(g, tiles(data, offset)), 1);
+        return windows;
+    };
+    auto * q = ggml_cont(g, tiles(padded(query, 0), 0));
+    auto * k = neighborhoods(key);
+    auto * ac = ggml_mul_mat(g, k, q);
+    auto * raw = ggml_mul_mat(g, ggml_cont(g, positions), padded(relative_query, 0));
+    // Key column j is at j-radius relative to the tile start. For row i,
+    // the descending position table index is (tile-1) - i + j.
+    auto * bd = ggml_view_4d(g, raw, keys, tile, heads, blocks,
+        raw->nb[1] - raw->nb[0], raw->nb[2], tile * raw->nb[1], Window::shift_offset * raw->nb[0]);
+    auto * scores = ggml_add(g, ac, bd);
+    auto * probabilities = ggml_soft_max_ext(g, scores, mask, scale, 0.f);
+    auto * v = ggml_cont(g, ggml_transpose(g, neighborhoods(value)));
+    auto * result = ggml_mul_mat(g, v, probabilities);
+    auto * ordered = ggml_cont(g, ggml_permute(g, result, 0, 2, 1, 3));
+    return core::wrap_tensor(ggml_view_4d(g, ordered, dim, heads, frames, 1,
+        ordered->nb[1], ordered->nb[2], frames * ordered->nb[2], 0),
+        core::TensorShape::from_dims({1, frames, heads, dim}), GGML_TYPE_F32);
+}
+
 engine::runtime::GraphOptimizationBackend graph_optimizer_backend_for(engine::core::BackendType type) {
     switch (type) {
         case engine::core::BackendType::Cpu:
@@ -199,7 +248,8 @@ engine::core::TensorValue build_encoder_layer(
     int64_t intermediate_size,
     int64_t heads,
     int64_t conv_kernel,
-    bool use_flash_attention) {
+    bool use_flash_attention,
+    bool local_attention) {
     namespace ai = engine::modules::attention::internal;
 
     modules::FeedForwardConfig ffn_config{hidden_size, intermediate_size, weights.ff1_linear1.bias.has_value()};
@@ -256,11 +306,17 @@ engine::core::TensorValue build_encoder_layer(
     auto q_u = ai::add_attention_bias(ctx, q_heads, weights.pos_bias_u, heads, head_dim);
     auto q_v = ai::add_attention_bias(ctx, q_heads, weights.pos_bias_v, heads, head_dim);
 
-    auto matrix_bd_raw = engine::modules::MatMulModule().build(ctx, q_v, ai::permute_tensor(ctx, p_heads, {0, 1, 3, 2}));
-    auto matrix_bd = relative_shift_view(ctx, matrix_bd_raw, seq_len);
+    auto dense_bias = [&] {
+        auto raw = modules::MatMulModule().build(ctx, q_v, ai::permute_tensor(ctx, p_heads, {0, 1, 3, 2}));
+        return relative_shift_view(ctx, raw, seq_len);
+    };
 
     engine::core::TensorValue context;
-    if (use_flash_attention) {
+    if (local_attention) {
+        context = local_context(ctx, q_u.tensor, q_v.tensor, k_heads.tensor, v_heads.tensor,
+                                p_heads.tensor, attention_mask.tensor, scale);
+    } else if (use_flash_attention) {
+        auto matrix_bd = dense_bias();
         // matrix_bd is the relative-position score term (Transformer-XL "BD" term);
         // it is exactly the "dense additive attention bias" ggml_flash_attn_ext_with_bias_mask
         // was built for — it fuses QK^T (the "AC" term via q_u), the bias add, the
@@ -287,6 +343,7 @@ engine::core::TensorValue build_encoder_layer(
             engine::core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], heads, head_dim}),
             GGML_TYPE_F32);
     } else {
+        auto matrix_bd = dense_bias();
         auto matrix_ac = engine::modules::MatMulModule().build(ctx, q_u, ai::permute_tensor(ctx, k_heads, {0, 1, 3, 2}));
         auto scores = engine::core::wrap_tensor(ggml_add(ctx.ggml, matrix_ac.tensor, matrix_bd.tensor), matrix_ac.shape, GGML_TYPE_F32);
         auto attn = engine::core::wrap_tensor(
@@ -314,6 +371,7 @@ engine::core::TensorValue build_encoder_layer(
 }
 
 struct ParakeetFastConformerEncoderRuntime::Graph {
+    bool local_attention = false;
     int64_t input_frames = 0;
     int64_t feature_dim = 0;
     int64_t encoded_frames = 0;
@@ -352,7 +410,9 @@ ParakeetFastConformerEncoderRuntime::ParakeetFastConformerEncoderRuntime(
 
 ParakeetFastConformerEncoderRuntime::~ParakeetFastConformerEncoderRuntime() = default;
 
-void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int64_t feature_dim) {
+void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int64_t feature_dim, bool local_attention) {
+    if (local_attention && !assets_->config.unified)
+        throw std::runtime_error("Local attention requires Unified");
     if (input_frames <= 0 || feature_dim <= 0) {
         throw std::runtime_error("Parakeet TDT encoder graph requires positive input shape");
     }
@@ -363,6 +423,8 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     // projections; the allocation itself is ~0.4 ms).
     const bool capacity_usable =
         graph_ != nullptr &&
+        graph_->local_attention == local_attention &&
+        (!local_attention || graph_->input_frames == input_frames) &&
         engine::modules::asr_graph_capacity_usable(graph_->input_frames, input_frames);
     if (capacity_usable &&
         graph_->backend == execution_context_->backend() &&
@@ -395,14 +457,18 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     }
 
     auto graph = std::make_unique<Graph>();
+    graph->local_attention = local_attention;
+    const int64_t position_frames = local_attention ? UnifiedLocalAttention::position_frames : stage3_frames;
     graph->input_frames = input_frames;
     graph->feature_dim = feature_dim;
     graph->encoded_frames = stage3_frames;
     graph->hidden = enc.hidden_size;
     graph->decoder_hidden = enc.hidden_size;  // encoder outputs raw 1024-dim
     graph->backend = execution_context_->backend();
+    const size_t nodes_per_layer = local_attention ? 320 : 256;
     graph->encoder = std::make_unique<engine::modules::ConformerEncoderRuntime>(
-        *execution_context_, engine::core::PreparedGraphConfig{"parakeet_tdt.encoder", graph_arena_bytes_, 1024 + static_cast<size_t>(enc.layers) * 256});
+        *execution_context_, engine::core::PreparedGraphConfig{"parakeet_tdt.encoder", graph_arena_bytes_,
+            1024 + static_cast<size_t>(enc.layers) * nodes_per_layer});
     auto & encoder = *graph->encoder;
     auto & ctx = encoder.context();
     graph->input = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({1, input_frames, feature_dim}));
@@ -411,12 +477,19 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     graph->mask2 = engine::core::make_tensor(ctx, GGML_TYPE_I32, engine::core::TensorShape::from_dims({1, stage2_frames}));
     graph->mask3 = engine::core::make_tensor(ctx, GGML_TYPE_I32, engine::core::TensorShape::from_dims({1, stage3_frames}));
     graph->keep_mask = engine::core::make_tensor(ctx, GGML_TYPE_I32, engine::core::TensorShape::from_dims({1, stage3_frames}));
-    graph->attention_keys = engine::core::make_tensor(ctx, GGML_TYPE_F32, engine::core::TensorShape::from_dims({stage3_frames}));
-    ggml_set_input(graph->attention_keys.tensor);
-    // Upload the shared key row once; materialize the contiguous softmax mask on the backend.
-    graph->attention_mask = engine::core::wrap_tensor(ggml_repeat(ctx.ggml,
-        graph->attention_keys.tensor, ggml_new_tensor_2d(ctx.ggml, GGML_TYPE_F32, stage3_frames, stage3_frames)),
-        engine::core::TensorShape::from_dims({stage3_frames, stage3_frames}));
+    if (local_attention) {
+        using Window = UnifiedLocalAttention;
+        const auto blocks = (stage3_frames + Window::tile - 1) / Window::tile;
+        graph->attention_mask = core::make_tensor(ctx, GGML_TYPE_F32,
+            core::TensorShape::from_dims({blocks, 1, Window::tile, Window::keys}));
+        ggml_set_input(graph->attention_mask.tensor);
+    } else {
+        graph->attention_keys = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({stage3_frames}));
+        ggml_set_input(graph->attention_keys.tensor);
+        graph->attention_mask = core::wrap_tensor(ggml_repeat(ctx.ggml,
+            graph->attention_keys.tensor, ggml_new_tensor_2d(ctx.ggml, GGML_TYPE_F32, stage3_frames, stage3_frames)),
+            core::TensorShape::from_dims({stage3_frames, stage3_frames}));
+    }
     for (auto * tensor : {graph->mask1.tensor, graph->mask2.tensor, graph->mask3.tensor,
                           graph->keep_mask.tensor}) {
         ggml_set_input(tensor);
@@ -459,13 +532,13 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
             x,
             graph->attention_mask,
             graph->keep_mask,
-            encoder.project_positions(enc_weights.layers[static_cast<size_t>(layer)].pos_weight, stage3_frames),
+            encoder.project_positions(enc_weights.layers[static_cast<size_t>(layer)].pos_weight, position_frames),
             enc_weights.layers[static_cast<size_t>(layer)],
             enc.hidden_size,
             enc.intermediate_size,
             enc.heads,
             enc.conv_kernel,
-            use_flash_attention_);
+            use_flash_attention_, local_attention);
     }
 
     // No projector here — encoder outputs raw 1024-dim. Projection to 640 happens in decoder joint_enc.
@@ -475,7 +548,7 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     encoder.prepare(graph->output, assets_->impl->encoder_graph_options(backend));
     debug::timing_log_scalar("parakeet_tdt.encoder.graph_alloc_ms", engine::debug::elapsed_ms(alloc_start, Clock::now()));
     debug::trace_log_scalar("parakeet_tdt.encoder.graph_buffer_bytes", static_cast<int64_t>(encoder.workspace_bytes()));
-    encoder.initialize_positions(positions_.get(enc.hidden_size, stage3_frames, enc.max_position_embeddings));
+    encoder.initialize_positions(positions_.get(enc.hidden_size, position_frames, enc.max_position_embeddings));
     graph_ = std::move(graph);
     const double build_ms = engine::debug::elapsed_ms(build_start, Clock::now());
     debug::timing_log_scalar("parakeet_tdt.encoder.graph_build_ms", build_ms);
@@ -485,8 +558,8 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
     debug::trace_log_scalar("parakeet_tdt.encoder.graph_encoded_frames", stage3_frames);
 }
 
-void ParakeetFastConformerEncoderRuntime::prepare_capacity(int64_t input_frames, int64_t feature_dim) {
-    ensure_graph(input_frames, feature_dim);
+void ParakeetFastConformerEncoderRuntime::prepare_capacity(int64_t input_frames, int64_t feature_dim, bool local_attention) {
+    ensure_graph(input_frames, feature_dim, local_attention);
 }
 
 void ParakeetFastConformerEncoderRuntime::release_offline_graph() {
@@ -494,7 +567,7 @@ void ParakeetFastConformerEncoderRuntime::release_offline_graph() {
 }
 
 ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
-    const ParakeetFrontendFeatures & features) {
+    const ParakeetFrontendFeatures & features, bool local_attention) {
     if (features.frames <= 0 || features.feature_dim <= 0) {
         throw std::runtime_error("Parakeet TDT encoder requires positive frontend shape");
     }
@@ -506,7 +579,7 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
          features.values.size() / features.feature_dim != static_cast<size_t>(features.frames))) {
         throw std::runtime_error("Parakeet Ultra frontend frame count or shape mismatch");
     }
-    ensure_graph(features.frames, features.feature_dim);
+    ensure_graph(features.frames, features.feature_dim, local_attention);
     auto & graph = *graph_;
 
     const auto & enc = assets_->config.encoder;
@@ -537,8 +610,7 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
     engine::modules::fill_asr_keep_mask(mask_scratch_, graph.encoded_frames, valid3);
     engine::core::write_tensor_i32(graph.keep_mask, mask_scratch_);
 
-    // Attention is fully bidirectional across the real frames, but the padded
-    // tail must be masked out of it.
+    // Both attention policies must exclude padded keys.
     //
     // ensure_graph() reuses a graph whose capacity merely *exceeds* the request,
     // and the input write above zero-pads up to that capacity. Zero input does
@@ -552,13 +624,28 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
     // Mask by key column only, never by query row: that leaves the padded query
     // rows (whose outputs are discarded below anyway) with a full set of valid
     // keys, so no softmax row degenerates to all -inf and produces NaN.
-    const size_t frames = static_cast<size_t>(graph.encoded_frames);
-    attention_mask_scratch_.assign(frames, 0.0f);
-    if (valid3 > 0 && valid3 < graph.encoded_frames) {
-        std::fill(attention_mask_scratch_.begin() + valid3, attention_mask_scratch_.end(),
-            -std::numeric_limits<float>::infinity());
+    if (local_attention) {
+        using Window = UnifiedLocalAttention;
+        const auto rows = graph.attention_mask.shape.dims[0] * Window::tile;
+        if (valid3 <= 0 || rows - valid3 > Window::radius)
+            throw std::runtime_error("Invalid Unified local attention tail");
+        attention_mask_scratch_.resize(rows * Window::keys);
+        for (int64_t row = 0; row < rows; ++row) {
+            const auto first = Window::first_key(row);
+            for (int64_t column = 0; column < Window::keys; ++column) {
+                attention_mask_scratch_[row * Window::keys + column] =
+                    Window::visible(row, first + column, valid3) ? 0.f : -std::numeric_limits<float>::infinity();
+            }
+        }
+        core::write_tensor_f32(graph.attention_mask, attention_mask_scratch_);
+    } else {
+        attention_mask_scratch_.assign(graph.encoded_frames, 0.0f);
+        if (valid3 > 0 && valid3 < graph.encoded_frames) {
+            std::fill(attention_mask_scratch_.begin() + valid3, attention_mask_scratch_.end(),
+                -std::numeric_limits<float>::infinity());
+        }
+        core::write_tensor_f32(graph.attention_keys, attention_mask_scratch_);
     }
-    engine::core::write_tensor_f32(graph.attention_keys, attention_mask_scratch_);
 
     engine::core::set_backend_threads(execution_context_->backend(), execution_context_->config().threads);
     const auto compute_start = Clock::now();

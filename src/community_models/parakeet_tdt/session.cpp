@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -479,7 +480,7 @@ ParakeetTDTOfflineSession::ParakeetTDTOfflineSession(
         duration_option(
             this->options(),
             option_prefix_ + "audio_chunk_threshold_sec",
-            assets_->config.unified ? 120.f : kDefaultAudioChunkThresholdSec,
+            assets_->config.unified ? static_cast<float>(kUnifiedFullSeconds) : kDefaultAudioChunkThresholdSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     if (assets_->config.ultra) {
@@ -510,6 +511,13 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
     // audio_chunk_mode=vad gets a graph built for the whole recording and
     // fails the encoder's relative-position ceiling before a chunk is cut.
     const auto chunk_mode = engine::audio::parse_audio_chunk_mode(request.options);
+    const double target_samples = capacity_sample_rate > 0
+        ? std::ceil(static_cast<double>(capacity_samples / std::max(capacity_channels, 1)) *
+                    assets_->config.frontend.sample_rate / capacity_sample_rate)
+        : 0;
+    const bool local = unified_local_attention(assets_->config,
+        chunk_mode == engine::audio::AudioChunkMode::Auto && offline_mode_ == "auto",
+        static_cast<int64_t>(target_samples), auto_full_context_max_samples_);
     const bool bounded_windows =
         chunk_mode == engine::audio::AudioChunkMode::Vad ||
         chunk_mode == engine::audio::AudioChunkMode::Fixed ||
@@ -518,11 +526,7 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
         chunk_mode == engine::audio::AudioChunkMode::QuietEnergy ||
         (chunk_mode == engine::audio::AudioChunkMode::Auto &&
          (offline_mode_ == "long_form" ||
-          (offline_mode_ == "auto" &&
-           // Compare durations at a common rate, matching run() after resampling.
-           static_cast<double>(request.audio->max_input_samples / std::max(request.audio->channels, 1)) *
-                   assets_->config.frontend.sample_rate >
-               static_cast<double>(auto_full_context_max_samples_) * request.audio->sample_rate)));
+          (offline_mode_ == "auto" && !local && target_samples > auto_full_context_max_samples_)));
 
     if (bounded_windows) {
         capacity_samples =
@@ -576,7 +580,7 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
     }
 
     if (frames > 0) {
-        encoder_->prepare_capacity(frames, assets_->config.frontend.feature_size);
+        encoder_->prepare_capacity(frames, assets_->config.frontend.feature_size, local);
     }
     decoder_->prepare();
     mark_prepared();
@@ -613,11 +617,14 @@ runtime::TaskResult ParakeetTDTOfflineSession::run(const runtime::TaskRequest & 
         throw runtime::InvalidRequestError("Parakeet TDT supports audio_chunk_mode=auto, fixed, vad, or none");
     }
     runtime::TaskResult result;
+    const bool local = unified_local_attention(assets_->config,
+        chunk_mode == engine::audio::AudioChunkMode::Auto && offline_mode_ == "auto",
+        target_samples, auto_full_context_max_samples_);
     const bool use_long_form =
         chunk_mode == engine::audio::AudioChunkMode::Fixed ||
         (chunk_mode == engine::audio::AudioChunkMode::Auto &&
          (offline_mode_ == "long_form" ||
-          (offline_mode_ == "auto" && target_samples > auto_full_context_max_samples_)));
+          (offline_mode_ == "auto" && !local && target_samples > auto_full_context_max_samples_)));
     const bool vad = chunk_mode == engine::audio::AudioChunkMode::Vad;
     if (use_long_form || (vad && assets_->config.ultra)) {
         auto & audio = *normalized_request.audio_input;
@@ -637,8 +644,10 @@ runtime::TaskResult ParakeetTDTOfflineSession::run(const runtime::TaskRequest & 
             ? run_independent_windows(audio, decode_options, request)
             : run_long_form(audio, decode_options, request);
     } else {
+        if (local) std::clog << "INFO: Unified offline switching to local attention [256,256]\n";
         const auto frontend = frontend_.extract(*normalized_request.audio_input, true);
-        const auto encoded = encoder_->encode(frontend);
+        runtime::throw_if_cancelled(request);
+        const auto encoded = encoder_->encode(frontend, local);
         runtime::throw_if_cancelled(request);
         if (assets_->config.ultra) {
             append_ultra(result.native_vad.emplace(), encoded, 0, 0, target_samples);
