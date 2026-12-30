@@ -170,6 +170,17 @@ ParakeetFastConformerWeights load_encoder_weights(
     engine::assets::TensorStorageType conv_st) {
     ParakeetFastConformerWeights w;
     w.subsampling = load_subsampling(store, source, config, matmul_st, conv_st);
+    if (config.ultra) {
+        auto & vad = w.vad.emplace();
+        vad.projection.weight = store.load_tensor_as_shape(source, "vad.proj.weight",
+            assets::TensorStorageType::F32, {128, 1024, 1}, core::TensorShape::from_dims({128, 1024}));
+        vad.projection.bias = store.load_f32_tensor(source, "vad.proj.bias", {128});
+        vad.context.weight = store.load_f32_tensor(source, "vad.ctx.weight", {128, 128, 5});
+        vad.context.bias = store.load_f32_tensor(source, "vad.ctx.bias", {128});
+        vad.output.weight = store.load_tensor_as_shape(source, "vad.out.weight",
+            assets::TensorStorageType::F32, {128, 1}, core::TensorShape::from_dims({1, 128}));
+        vad.output.bias = store.load_f32_tensor(source, "vad.out.bias", {1});
+    }
     w.layers.reserve(static_cast<size_t>(config.encoder.layers));
     for (int64_t i = 0; i < config.encoder.layers; ++i)
         w.layers.push_back(load_encoder_layer(store, source, config, i, matmul_st));

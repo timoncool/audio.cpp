@@ -102,6 +102,17 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_family_loader(std::string famil
     config.load_assets = [family](const auto & path) {
         return load_parakeet_assets(path, family);
     };
+    if (family == "parakeet_tdt") {
+        config.refine_capabilities = [](const auto & assets, auto & caps) {
+            caps.supports_native_vad = assets.config.ultra;
+        };
+        config.refine_metadata = [](const auto & assets, auto & info) {
+            if (assets.config.ultra) {
+                info.variant = "Parakeet Ultra 0.6B";
+                info.description = "Parakeet-TDT ASR with native pre-encoder speech probabilities";
+            }
+        };
+    }
     config.create_session = [](const runtime::TaskSpec & task, const runtime::SessionOptions & options,
         std::shared_ptr<const ParakeetTDTAssets> assets, std::shared_ptr<const model_spec::ModelContract> contract) {
         const auto & impl = *assets->impl;

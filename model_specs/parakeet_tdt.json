@@ -99,6 +99,12 @@
     ],
     "session": [
       {
+        "name": "require_ultra",
+        "type": "bool",
+        "description": "When specified, require the validated Ultra GGUF with a native VAD head (true), or a non-Ultra model (false). Never changes model selection.",
+        "required": false
+      },
+      {
         "name": "weight_type",
         "type": "enum",
         "description": "Shared matmul weight storage type; default native.",

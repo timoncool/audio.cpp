@@ -63,6 +63,22 @@ struct ParakeetConfig {
     std::vector<int32_t> durations = {0, 1, 2, 3, 4};
     ParakeetFrontendConfig frontend;
     ParakeetFastConformerConfig encoder;
+    bool ultra = false;
+};
+
+class TdtFrameCursor {
+public:
+    TdtFrameCursor(const ParakeetConfig & config, int64_t frames);
+    bool active() const { return frame_ < frames_ && (!global_ || remaining_ > 0); }
+    int64_t frame() const { return frame_; }
+    void advance(bool blank, int32_t duration);
+
+private:
+    bool global_;
+    int64_t frames_;
+    int64_t symbols_per_frame_;
+    int64_t remaining_;
+    int64_t frame_ = 0;
 };
 
 struct ParakeetTDTAssets {

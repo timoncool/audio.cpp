@@ -355,6 +355,23 @@ void ParakeetTDTDecoderRuntime::reset_state() {
     state_initialized_ = true;
 }
 
+TdtFrameCursor::TdtFrameCursor(const ParakeetConfig & config, int64_t frames)
+    : global_(config.ultra), frames_(frames), symbols_per_frame_(config.max_symbols_per_step),
+      remaining_(symbols_per_frame_) {
+    if (symbols_per_frame_ <= 0 || frames < 0 || frames > std::numeric_limits<int64_t>::max() / symbols_per_frame_)
+        throw std::runtime_error("invalid TDT iteration budget");
+    if (global_) remaining_ *= frames;
+}
+
+void TdtFrameCursor::advance(bool blank, int32_t duration) {
+    // Ultra charges every joint evaluation, even a blank, to the whole window.
+    --remaining_;
+    if (duration > 0) frame_ += duration;
+    else if (blank || (!global_ && remaining_ == 0)) ++frame_;
+    else return;
+    if (!global_) remaining_ = symbols_per_frame_;
+}
+
 ParakeetDecodedText ParakeetTDTDecoderRuntime::decode_incremental(
     const ParakeetEncodedAudio& enc,
     const ParakeetDecodeOptions& opts,
@@ -371,6 +388,7 @@ ParakeetDecodedText ParakeetTDTDecoderRuntime::decode_incremental(
     hotwords_ = opts.hotwords;
     engine::core::set_backend_threads(execution_context_->backend(), execution_context_->config().threads);
     const auto& cfg = assets_->config;
+    TdtFrameCursor cursor(cfg, enc.valid_frames);
     const int64_t max_tok = opts.max_tokens > 0
         ? opts.max_tokens
         : (enc.valid_frames * cfg.max_symbols_per_step);
@@ -383,10 +401,8 @@ ParakeetDecodedText ParakeetTDTDecoderRuntime::decode_incremental(
     const int32_t blank = static_cast<int32_t>(cfg.blank_token_id);
 
     // TDT decode loop with duration-based frame skipping
-    int64_t fi = 0;
-    int64_t last_label_frame = -1;
-    int64_t labels_at_current_frame = 0;
-    while (fi < enc.valid_frames && static_cast<int64_t>(out.token_ids.size()) < max_tok) {
+    while (cursor.active() && static_cast<int64_t>(out.token_ids.size()) < max_tok) {
+        const int64_t fi = cursor.frame();
         const float* f = enc.values.data() + static_cast<std::ptrdiff_t>(fi * enc.hidden_size);
         int32_t dur_id = 0;
         const int32_t tok = run_step(
@@ -397,28 +413,13 @@ ParakeetDecodedText ParakeetTDTDecoderRuntime::decode_incremental(
         predictor_cache_valid_ = true;
         pending_input_token_ = tok;
 
-        int32_t duration = cfg.durations.at(static_cast<size_t>(dur_id));
-        if (tok == blank) {
-            // A zero-duration blank must still make progress.
-            fi += duration == 0 ? 1 : duration;
-            continue;
-        }
+        const int32_t duration = cfg.durations.at(static_cast<size_t>(dur_id));
+        cursor.advance(tok == blank, duration);
+        if (tok == blank) continue;
 
         out.token_ids.push_back(tok);
         out.token_frame_indices.push_back(static_cast<int32_t>(frame_offset + fi));
         out.durations.push_back(duration);
-
-        if (fi == last_label_frame) {
-            ++labels_at_current_frame;
-        } else {
-            last_label_frame = fi;
-            labels_at_current_frame = 1;
-        }
-
-        fi += duration;
-        if (labels_at_current_frame >= cfg.max_symbols_per_step && fi == last_label_frame) {
-            ++fi;
-        }
     }
     out = format_tokens(
         std::move(out.token_ids),

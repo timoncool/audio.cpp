@@ -19,6 +19,7 @@ struct ParakeetEncodedAudio {
     int64_t frames = 0;
     int64_t valid_frames = 0;
     int64_t hidden_size = 0;
+    std::vector<float> vad_probabilities;
 };
 
 // Builds a single FastConformer encoder layer's graph ops (feed-forward 1,

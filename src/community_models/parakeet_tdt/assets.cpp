@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <regex>
 #include <stdexcept>
 #include <utility>
 
@@ -65,6 +66,88 @@ const assets::transcribe_cpp::NameRules & subsampling_rules() {
     return rules;
 }
 
+std::shared_ptr<const assets::TensorSource> open_ultra_source(
+    const std::filesystem::path & path, const assets::GgufMetadata & metadata) {
+    if (metadata.require_string("general.architecture") != "parakeet" ||
+        metadata.has("audiocpp.tensor_names") || metadata.has("audiocpp.tensor_ranks") ||
+        metadata.has("audiocpp.tensor_shapes"))
+        throw std::runtime_error("Parakeet Ultra requires native Parakeet GGUF tensors");
+
+    gguf_context_ptr header(gguf_init_from_file(path.string().c_str(), {true, nullptr}));
+    if (!header) throw std::runtime_error("Invalid Parakeet Ultra GGUF header");
+    const auto size = std::filesystem::file_size(path);
+    const auto start = gguf_get_data_offset(header.get());
+    for (int64_t i = 0; i < gguf_get_n_tensors(header.get()); ++i) {
+        const auto offset = gguf_get_tensor_offset(header.get(), i);
+        if (start > size || offset > size - start || gguf_get_tensor_size(header.get(), i) > size - start - offset)
+            throw std::runtime_error(std::string("Parakeet Ultra truncated tensor: ") + gguf_get_tensor_name(header.get(), i));
+    }
+    static const auto rules = [] {
+        auto result = subsampling_rules();
+        result.emplace_back(std::regex(R"(^vad\.(proj|ctx|out)\.(weight|bias)$)"), "vad.$1.$2");
+        return result;
+    }();
+    auto source = assets::transcribe_cpp::open_renamed(path, rules);
+    const auto check = [&](const char * name, std::initializer_list<int64_t> shape) {
+        const auto tensor = source->require_metadata(name);
+        if (assets::ggml_type_for_tensor_dtype(tensor.dtype) != GGML_TYPE_F32 ||
+            tensor.shape != std::vector<int64_t>(shape))
+            throw std::runtime_error(std::string("Invalid Parakeet Ultra F32 tensor: ") + name);
+    };
+    check("vad.proj.weight", {128, 1024, 1});
+    check("vad.proj.bias", {128});
+    check("vad.ctx.weight", {128, 128, 5});
+    check("vad.ctx.bias", {128});
+    check("vad.out.weight", {128, 1});
+    check("vad.out.bias", {1});
+    return source;
+}
+
+void validate_ultra(const assets::GgufMetadata & metadata, const ParakeetConfig & config) {
+    const auto & enc = config.encoder;
+    if (metadata.tensor_count() != 703 || enc.hidden_size != 1024 || enc.intermediate_size != 4096 ||
+        enc.layers != 24 || enc.heads != 8 || enc.conv_kernel != 9 || enc.subsampling_channels != 256 ||
+        enc.max_position_embeddings != 5000 || config.decoder_hidden_size != 640 || config.vocab_size != 8193 ||
+        metadata.require_bool("stt.parakeet.encoder.use_bias") ||
+        metadata.require_bool("stt.parakeet.encoder.xscaling") ||
+        metadata.require_int("stt.parakeet.encoder.att_context_left") != -1 ||
+        metadata.require_int("stt.parakeet.encoder.att_context_right") != -1 ||
+        metadata.require_string("stt.parakeet.encoder.att_context_style") != "regular" ||
+        metadata.require_int("stt.parakeet.encoder.conv_context_left") != 4 ||
+        metadata.require_int("stt.parakeet.encoder.conv_context_right") != 4 ||
+        metadata.require_string("stt.parakeet.encoder.conv_norm_type") != "batch_norm" ||
+        metadata.require_string("stt.parakeet.encoder.length_masking") != "kestrel")
+        throw std::runtime_error("Unsupported Parakeet Ultra encoder or predictor");
+    if (config.max_symbols_per_step != 10 ||
+        metadata.require_int_array("stt.parakeet.tdt.durations") != std::vector<int64_t>{0, 1, 2, 3, 4} ||
+        metadata.require_string("stt.parakeet.tdt.symbol_budget") != "global" ||
+        metadata.require_int("stt.parakeet.joint.hidden") != 640 ||
+        metadata.require_int("stt.parakeet.joint.num_extra_outputs") != 5 ||
+        metadata.require_string("stt.parakeet.joint.activation") != "relu")
+        throw std::runtime_error("Unsupported Parakeet Ultra TDT head");
+    const auto & frontend = config.frontend;
+    if (frontend.feature_size != 128 || frontend.n_fft != 512 || frontend.win_length != 400 ||
+        frontend.hop_length != 160 || frontend.preemphasis != 0.97f ||
+        metadata.require_string("stt.frontend.type") != "mel" ||
+        metadata.require_string("stt.frontend.window") != "hann" ||
+        metadata.require_string("stt.frontend.normalize") != "per_feature" ||
+        metadata.require_f32("stt.frontend.dither") != 0.f ||
+        metadata.require_f32("stt.frontend.f_min") != 0.f ||
+        metadata.require_f32("stt.frontend.f_max") != 8000.f)
+        throw std::runtime_error("Unsupported Parakeet Ultra frontend");
+    if (metadata.require_int("stt.parakeet.vad.hidden") != 128 ||
+        metadata.require_int("stt.parakeet.vad.context_kernel") != 5 ||
+        metadata.require_string("stt.parakeet.vad.activation") != "silu" ||
+        metadata.require_f32("stt.parakeet.vad.speech_threshold") != 0.5f ||
+        metadata.require_f32("stt.parakeet.vad.min_speech_seconds") != 0.1f ||
+        metadata.require_f32("stt.parakeet.vad.min_gap_seconds") != 0.1f ||
+        metadata.require_f32("stt.parakeet.segmenter.max_segment_seconds") != 30.f ||
+        metadata.require_f32("stt.parakeet.segmenter.min_segment_seconds") != 1.f ||
+        metadata.require_f32("stt.parakeet.segmenter.min_pause_seconds") != 0.2f ||
+        metadata.require_f32("stt.parakeet.segmenter.scan_block_seconds") != 120.f)
+        throw std::runtime_error("Unsupported Parakeet Ultra VAD or segmenter");
+}
+
 std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::filesystem::path & path, std::string_view family) {
     const assets::GgufMetadata metadata(path);
     if (metadata.require_string("stt.parakeet.head_kind") != "tdt") {
@@ -73,6 +156,15 @@ std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::f
     auto assets = std::make_shared<ParakeetTDTAssets>();
     assets->impl = &implementation_for_family(family);
     auto & config = assets->config;
+    const bool ultra = metadata.find_string("stt.variant") == "tdt-0.6b-ultra";
+    if (ultra) {
+        if (family != "parakeet_tdt") throw std::runtime_error("Parakeet Ultra requires parakeet_tdt");
+        assets->source = open_ultra_source(path, metadata);
+    } else {
+        if (metadata.has("stt.parakeet.vad.hidden"))
+            throw std::runtime_error("Parakeet VAD requires stt.variant=tdt-0.6b-ultra");
+        assets->source = assets::transcribe_cpp::open_renamed(path, subsampling_rules());
+    }
     config.model_type = "parakeet_tdt";
     config.vocab_size = metadata.require_int("stt.parakeet.predictor.vocab");
     config.blank_token_id = metadata.require_int("tokenizer.ggml.blank_token_id");
@@ -115,12 +207,18 @@ std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::f
     }
     assets->tokenizer = std::make_shared<engine::tokenizers::HuggingFaceTokenizerJson>(std::move(tokens), "\xE2\x96\x81", true);
 
-    assets->source = assets::transcribe_cpp::open_renamed(path, subsampling_rules());
     const auto conv_in = assets->source->require_metadata("encoder.subsampling.layers.0.weight");
     if (conv_in.shape.size() != 4) throw std::runtime_error("transcribe.cpp Parakeet GGUF has an unexpected subsampling conv");
     config.encoder.subsampling_kernel = conv_in.shape[3];
     config.encoder.subsampling_stride = 2;
     validate_config(config);
+    if (ultra) {
+        validate_ultra(metadata, config);
+        config.variant = "tdt-0.6b-ultra";
+        config.encoder.subsampling_scale_mode = ParakeetSubsamplingScaleMode::FromConfig;
+        config.encoder.scale_input = false;
+        config.ultra = true;
+    }
     return assets;
 }
 

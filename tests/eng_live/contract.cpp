@@ -5,6 +5,12 @@
 #include "engine/framework/runtime/cache.h"
 #include "engine/framework/runtime/partial_text.h"
 #include "engine/framework/runtime/session.h"
+#include "engine/framework/runtime/registry.h"
+#include "engine/framework/runtime/model.h"
+#include "engine/framework/core/backend.h"
+#include <cmath>
+#include <thread>
+#include <cstdlib>
 #include "engine/models/nemotron_asr/frontend.h"
 #include "engine/models/nemotron_asr/loader.h"
 
@@ -122,6 +128,116 @@ void check_recording(const char * package, const char * recording, const std::st
     std::cout << "Nemotron CPU recording: " << expected << '\n';
 }
 
+void check_ultra(const char * path, const char * recording) {
+    auto registry = runtime::make_default_registry();
+    runtime::ModelLoadRequest load;
+    load.model_path = std::filesystem::u8path(path);
+    load.family_hint = "parakeet_tdt";
+    auto model = registry.load(load);
+    if (!model->capabilities().supports_native_vad || model->metadata().variant.find("Ultra") == std::string::npos)
+        throw std::runtime_error("validated Ultra GGUF advertised as stock v3");
+    const runtime::TaskSpec streaming{runtime::VoiceTaskKind::Asr, runtime::RunMode::Streaming};
+    const runtime::TaskSpec offline{runtime::VoiceTaskKind::Asr, runtime::RunMode::Offline};
+    runtime::SessionOptions options;
+    options.backend.type = core::BackendType::Cpu;
+    options.backend.threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    options.options["parakeet_tdt.require_ultra"] = "false";
+    try {
+        (void)model->create_task_session(streaming, options);
+        throw std::logic_error("Ultra was accepted as v3");
+    } catch (const std::runtime_error & e) {
+        if (std::string(e.what()).find("require_ultra") == std::string::npos) throw;
+    }
+    options.options["parakeet_tdt.require_ultra"] = "true";
+    options.options["parakeet_tdt.audio_chunk_duration_sec"] = "1.6";
+    options.options["parakeet_tdt.left_context_sec"] = "3.2";
+    options.options["parakeet_tdt.right_context_sec"] = "0.8";
+    auto wav = audio::read_wav_f32(std::filesystem::u8path(recording));
+    if (wav.channels != 1 || wav.sample_rate != 16000 || wav.samples.size() < 40000)
+        throw std::runtime_error("expected at least 2.5 seconds of mono 16 kHz speech");
+    runtime::AudioBuffer input{wav.sample_rate, wav.channels, std::move(wav.samples)};
+    auto prepared = runtime::build_preparation_request(input);
+    auto base = model->create_task_session(streaming, options);
+    auto & stream = dynamic_cast<runtime::IStreamingVoiceTaskSession &>(*base);
+    stream.prepare(prepared);
+    const auto exercise = [&](size_t size, size_t chunk) {
+        std::vector<float> observations;
+        int64_t offset = 0;
+        stream.set_stream_event_sink([&](const runtime::StreamEvent & event) {
+            if (!event.native_vad) return;
+            const auto & window = *event.native_vad;
+            if (window.start_sample != offset || window.hop_samples != 1280 ||
+                window.sample_rate != 16000 || window.valid_samples <= 0)
+                throw std::runtime_error("invalid activity clock");
+            offset += window.valid_samples;
+            observations.insert(observations.end(), window.probabilities.begin(), window.probabilities.end());
+        });
+        stream.start_stream({});
+        for (size_t at = 0; at < size; at += chunk) {
+            auto returned = stream.process_audio_chunk({16000, 1, static_cast<int64_t>(at),
+                {input.samples.begin() + at, input.samples.begin() + std::min(at + chunk, size)}});
+            if (returned.native_vad) throw std::runtime_error("VAD returned twice");
+        }
+        auto result = stream.finish_stream();
+        stream.set_stream_event_sink({});
+        if (offset != static_cast<int64_t>(size) || !result.native_vad ||
+            result.native_vad->valid_samples != offset || result.native_vad->start_sample ||
+            result.native_vad->probabilities != observations ||
+            observations.size() != (size / 160 + 7) / 8)
+            throw std::runtime_error("lost or repeated VAD observations at EOF");
+        return result;
+    };
+    const auto reference = exercise(input.samples.size(), 97);
+    const auto & p = reference.native_vad->probabilities;
+    const auto range = std::minmax_element(p.begin(), p.end());
+    if (reference.word_timestamps.empty() || reference.text_output.value().text.empty() ||
+        *range.first >= 0.5f || *range.second < 0.5f)
+        throw std::runtime_error("missing transcript or uninformative speech head");
+    // A shorter clip in the same graph must not inherit padding or the prior tail.
+    (void)exercise(25600 + 159, 113);
+    (void)exercise(25600 + 160, 2051);
+    const auto repeat = exercise(input.samples.size(), input.samples.size());
+    if (repeat.text_output.value().text != reference.text_output.value().text ||
+        repeat.native_vad->probabilities.size() != p.size())
+        throw std::runtime_error("packetization changed number of observations or transcript");
+    for (size_t i = 0; i < p.size(); ++i) {
+        if (std::abs(p[i] - repeat.native_vad->probabilities[i]) > 1e-5f)
+            throw std::runtime_error("packetization changed native activity");
+    }
+    runtime::TaskRequest cancel;
+    cancel.cancel_flag = std::make_shared<std::atomic_bool>(true);
+    try {
+        stream.start_stream(cancel);
+        throw std::logic_error("cancelled Ultra request accepted");
+    } catch (const runtime::TaskCancelled &) {}
+    base.reset();
+    const auto verify = [&](const char * strategy, const char * mode) {
+        options.options["parakeet_tdt.long_form_strategy"] = strategy;
+        auto file = model->create_task_session(offline, options);
+        auto & session = dynamic_cast<runtime::IOfflineVoiceTaskSession &>(*file);
+        runtime::TaskRequest request;
+        request.audio_input = input;
+        request.options["audio_chunk_mode"] = mode;
+        prepared.options = request.options;
+        session.prepare(prepared);
+        const auto result = session.run(request);
+        if (!result.native_vad || result.native_vad->probabilities.size() != p.size() ||
+            result.word_timestamps.empty() || (std::string(mode) == "vad" && result.speech_segments.empty()))
+            throw std::runtime_error("missing activity, time spans or words in offline Ultra");
+        if (std::string(mode) == "vad") {
+            std::fill(request.audio_input->samples.begin(), request.audio_input->samples.end(), 0.f);
+            const auto silence = session.run(request);
+            if (!silence.speech_segments.empty() || !silence.text_output.value().text.empty() ||
+                !silence.native_vad || silence.native_vad->probabilities.size() != p.size())
+                throw std::runtime_error("silence must retain a complete track but no speech");
+        }
+    };
+    verify("stateful", "fixed");
+    verify("stateless", "fixed");
+    verify("stateful", "vad");
+    std::cout << "Ultra file, buffered streaming, reset, cancellation, native VAD: " << p.size() << " frames\n";
+}
+
 int main(int argc, char ** argv) try {
     const auto assets = std::make_shared<NemotronASRAssets>();
     const NemotronFrontend frontend(assets);
@@ -182,9 +298,13 @@ int main(int argc, char ** argv) try {
     const auto stock = model_spec::model_contract("parakeet_tdt").value();
     if (stock.capabilities.supported_tasks.size() != 1 ||
         stock.capabilities.supported_tasks.front().task != runtime::VoiceTaskKind::Asr ||
+        !stock.session_option_keys.count("parakeet_tdt.require_ultra") ||
         !stock.session_option_keys.count("parakeet_tdt.vad_model_path"))
         throw std::runtime_error("Parakeet TDT external VAD is not an Ultra head");
     std::cout << "Nemotron deltas, words, tail, reset, isolation, cancellation; Parakeet ASR contract OK\n";
+    const auto * ultra = std::getenv("SPEECH_ULTRA_GGUF");
+    const auto * wav = std::getenv("SPEECH_ULTRA_WAV");
+    if (ultra && wav) check_ultra(ultra, wav);
     if (argc == 4 && std::string(argv[1]) == "--compare-parakeet") {
         compare_parakeet(std::filesystem::u8path(argv[2]), std::filesystem::u8path(argv[3]));
     } else if (argc == 4) {
@@ -192,7 +312,7 @@ int main(int argc, char ** argv) try {
     } else if (argc != 1) {
         throw std::runtime_error("expected: eng_live_contract [package speech.wav final_phrase | --compare-parakeet v3.gguf ultra.gguf]");
     } else {
-        std::cout << "Contract only; no model inference\n";
+        if (!ultra || !wav) std::cout << "Contract only; no model inference\n";
     }
     return 0;
 } catch (const std::exception & error) {

@@ -77,14 +77,17 @@ public:
 private:
     runtime::TaskResult run_long_form(
         const runtime::AudioBuffer & audio,
-        const ParakeetDecodeOptions & options);
+        const ParakeetDecodeOptions & options,
+        const runtime::TaskRequest & control);
     runtime::TaskResult run_independent_windows(
         const runtime::AudioBuffer & audio,
-        const ParakeetDecodeOptions & options);
+        const ParakeetDecodeOptions & options,
+        const runtime::TaskRequest & control);
     runtime::TaskResult run_vad_chunks(
         const runtime::AudioBuffer & audio,
         const std::unordered_map<std::string, std::string> & request_options,
-        const ParakeetDecodeOptions & options);
+        const ParakeetDecodeOptions & options,
+        const runtime::TaskRequest & control);
     runtime::IOfflineVoiceTaskSession & vad_session();
 
     enum class LongFormStrategy { Stateful, Stateless };
@@ -131,6 +134,8 @@ private:
     int64_t next_center_start_sample_ = 0;
     int64_t buffer_start_sample_ = 0;
     int64_t received_samples_ = 0;
+    runtime::NativeVad native_vad_;
+    runtime::TaskRequest cancellation_;
     runtime::AudioBuffer streaming_audio_;
     std::unique_ptr<WindowFrontend> window_frontend_;
     ParakeetDecodeOptions streaming_decode_options_;

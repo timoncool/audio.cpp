@@ -116,6 +116,14 @@ protected:
         publish_event(std::move(event), true);
     }
 
+    // One non-overlapping range per consume_audio() call; unlike a word
+    // hypothesis, it must be delivered even in the absence of speech.
+    void publish_native_vad(NativeVad range) {
+        StreamEvent event;
+        event.native_vad = std::move(range);
+        publish_event(std::move(event));
+    }
+
     void publish_hypothesis(Transcript transcript) {
         StreamEvent event;
         event.partial_text_snapshot = std::move(transcript);
@@ -139,10 +147,16 @@ private:
     // Keeping this distinction here avoids model-local callback/return branches.
     void publish_event(StreamEvent event, bool append_words = false) {
         if (sink_) {
-            if (event.partial_text || event.partial_text_snapshot ||
+            if (event.partial_text || event.partial_text_snapshot || event.native_vad ||
                 !event.word_timestamps.empty() || !event.voice_activity.empty() ||
                 event.is_final) sink_(event);
             return;
+        }
+        if (event.native_vad) {
+            if (pending_event_.native_vad) {
+                throw std::logic_error("multiple native VAD ranges within one audio chunk");
+            }
+            pending_event_.native_vad = std::move(event.native_vad);
         }
         if (event.partial_text) {
             if (!pending_event_.partial_text) pending_event_.partial_text = Transcript{};

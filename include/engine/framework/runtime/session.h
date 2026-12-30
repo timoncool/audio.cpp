@@ -225,6 +225,17 @@ struct CustomSchemaOutput {
     io::json::Value data;
 };
 
+// Probabilities from an ASR model's own activity head, not external
+// segmentation or a thresholded reconstruction. Sample indices are in this
+// track's clock (it can differ from the original recording's sample rate).
+struct NativeVad {
+    int sample_rate = 0;
+    int64_t hop_samples = 0;
+    int64_t start_sample = 0;
+    int64_t valid_samples = 0;
+    std::vector<float> probabilities;
+};
+
 struct TaskResult {
     std::optional<AudioBuffer> audio_output = std::nullopt;
     std::vector<NamedAudioBuffer> named_audio_outputs;
@@ -235,6 +246,7 @@ struct TaskResult {
     std::optional<CustomSchemaOutput> custom_schema_output = std::nullopt;
     std::optional<VoiceArtifact> artifact_output = std::nullopt;
     std::vector<VoiceArtifact> output_artifacts;
+    std::optional<NativeVad> native_vad;
 };
 
 // How the word_timestamps of a stream event relate to those of earlier events.
@@ -262,6 +274,7 @@ struct StreamEvent {
     // Revisable whole-transcript hypothesis; clients replace their provisional
     // display. partial_text remains append-only committed text. Opt-in only.
     std::optional<Transcript> partial_text_snapshot = std::nullopt;
+    std::optional<NativeVad> native_vad;
 };
 
 enum class StreamingInputKind {

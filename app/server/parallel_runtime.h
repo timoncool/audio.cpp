@@ -69,6 +69,9 @@ private:
         // session pointers that may be concurrently unloaded.
         std::atomic<size_t> parallel_capacity{0};
         std::atomic<bool> loaded{false};
+        // Snapshot for /v1/models. The load lease may be unavailable while
+        // reporting status, so never dereference the mutable model here.
+        std::atomic<bool> native_vad{false};
         // Steady-clock ms of the most recent load or run of this model. Orders
         // eviction when max_loaded_models forces an unload: the least recently
         // used idle model goes first.

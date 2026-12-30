@@ -33,6 +33,8 @@ struct CapabilitySet {
     bool supports_speaker_reference = false;
     bool supports_style_condition = false;
     bool supports_timestamps = false;
+    // Checkpoint-specific raw activity head, independent of external endpointing.
+    bool supports_native_vad = false;
 };
 
 struct ModelMetadata {

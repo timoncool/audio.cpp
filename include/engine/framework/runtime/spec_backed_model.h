@@ -42,6 +42,7 @@ struct SpecBackedVoiceModelConfig {
     std::function<PackageLoadTarget(const assets::ModelPackage &)> package_load;
     // Refine the capabilities of a loaded checkpoint while keeping the family catalog unchanged.
     std::function<void(const Assets &, CapabilitySet &)> refine_capabilities;
+    std::function<void(const Assets &, ModelMetadata &)> refine_metadata;
 };
 
 inline std::shared_ptr<const engine::model_spec::ModelContract> require_model_contract(std::string family) {
@@ -159,9 +160,10 @@ public:
         if (assets_ == nullptr) {
             throw std::invalid_argument(config_.family + " loaded model requires assets");
         }
-        if (config_.refine_capabilities) {
+        if (config_.refine_capabilities || config_.refine_metadata) {
             auto refined = std::make_shared<engine::model_spec::ModelContract>(*contract_);
-            config_.refine_capabilities(*assets_, refined->capabilities);
+            if (config_.refine_capabilities) config_.refine_capabilities(*assets_, refined->capabilities);
+            if (config_.refine_metadata) config_.refine_metadata(*assets_, refined->metadata);
             contract_ = std::move(refined);
         }
     }
@@ -244,6 +246,7 @@ public:
         ModelInspection inspection;
         inspection.model_root = assets->resources.model_root();
         inspection.metadata = contract->metadata;
+        if (config_.refine_metadata) config_.refine_metadata(*assets, inspection.metadata);
         inspection.capabilities = contract->capabilities;
         if (config_.refine_capabilities) {
             config_.refine_capabilities(*assets, inspection.capabilities);

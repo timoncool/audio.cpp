@@ -976,6 +976,7 @@ void ServerState::ensure_model_loaded_locked(LoadedModel & model) {
     model.session = std::move(session);
     model.offline = offline;
     model.streaming = streaming;
+    model.native_vad.store(model.model->capabilities().supports_native_vad);
     model.loaded.store(true);
 }
 
@@ -2941,6 +2942,7 @@ std::string ServerState::models_json(bool include_session_options, bool include_
         }
         const auto & model = *models_[i];
         std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+        const bool loaded = model.loaded.load();
         out << "{\"id\":" << json_quote(model.config.id)
             << ",\"object\":\"model\""
             << ",\"owned_by\":\"engine\""
@@ -2948,9 +2950,12 @@ std::string ServerState::models_json(bool include_session_options, bool include_
             << ",\"task\":" << json_quote(engine::runtime::to_string(model.task.task))
             << ",\"mode\":" << json_quote(engine::runtime::to_string(model.task.mode))
             << ",\"device\":" << model.config.device.value_or(config_.device)
-            << ",\"loaded\":" << (model.loaded.load() ? "true" : "false")
+            << ",\"loaded\":" << (loaded ? "true" : "false")
             << ",\"configured\":" << (configured_models_.count(model.config.id) != 0 ? "true" : "false")
             << ",\"path\":" << json_quote(model.config.path.string());
+        if (loaded && model.native_vad.load()) {
+            out << ",\"native_vad\":true";
+        }
         if (include_session_options) {
             out << ",\"session_options\":" << options_json(model.config.session_options);
         }

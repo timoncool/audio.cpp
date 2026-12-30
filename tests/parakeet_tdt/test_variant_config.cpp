@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -122,6 +123,77 @@ void test_config(const std::filesystem::path & root) {
         catch (const std::runtime_error &) { rejected = true; }
         engine::test::require(rejected, "invalid or obsolete package policy rejected");
     }
+}
+
+void test_ultra(const std::filesystem::path & root) {
+    using namespace engine::community_models::parakeet_tdt;
+    write(root / "config.json", config("", R"(,"variant":"tdt-0.6b-ultra")"));
+    {
+        engine::model_spec::ScopedSpecOverride spec(
+            std::filesystem::path(ENGINE_REPO_ROOT) / "model_specs/parakeet_tdt.json", root);
+        engine::test::require(!load_parakeet_assets(root)->config.ultra, "JSON variant cannot enable Ultra");
+    }
+    const auto path = root / "invalid-ultra.gguf";
+    const auto reject = [&](const char * variant, ggml_type type, int64_t width, bool header_only,
+                            const char * expected) {
+        gguf_context_ptr header(gguf_init_empty());
+        gguf_set_val_str(header.get(), "general.architecture", "parakeet");
+        gguf_set_val_str(header.get(), "stt.parakeet.head_kind", "tdt");
+        gguf_set_val_str(header.get(), "stt.variant", variant);
+        ggml_context_ptr context(ggml_init({1024 * 1024, nullptr, false}));
+        auto * projection = ggml_new_tensor_3d(context.get(), type, 1, width, 128);
+        ggml_set_name(projection, "vad.proj.weight");
+        ggml_set_zero(projection);
+        gguf_add_tensor(header.get(), projection);
+        engine::test::require(gguf_write_to_file(header.get(), path.string().c_str(), header_only),
+                              "write Ultra negative fixture");
+        try {
+            (void)load_parakeet_assets(path);
+        } catch (const std::runtime_error & error) {
+            engine::test::require(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            return;
+        }
+        throw std::runtime_error("invalid Ultra fixture accepted");
+    };
+    reject("tdt-0.6b-v3", GGML_TYPE_F32, 1024, false, "unsupported tensor");
+    reject("tdt-0.6b-ultra", GGML_TYPE_F32, 1024, true, "truncated tensor");
+    reject("tdt-0.6b-ultra", GGML_TYPE_F16, 1024, false, "Invalid Parakeet Ultra F32 tensor");
+    reject("tdt-0.6b-ultra", GGML_TYPE_F32, 512, false, "Invalid Parakeet Ultra F32 tensor");
+
+    if (const auto * file = std::getenv("SPEECH_ULTRA_GGUF")) {
+        const auto model = load_parakeet_assets(file);
+        const auto & cfg = model->config;
+        engine::test::require(cfg.ultra && cfg.variant == "tdt-0.6b-ultra" &&
+                              cfg.encoder.subsampling_scale_mode == ParakeetSubsamplingScaleMode::FromConfig &&
+                              !cfg.encoder.scale_input, "native Ultra without sqrt fold");
+        for (const auto * name : {"vad.proj.weight", "vad.proj.bias", "vad.ctx.weight", "vad.ctx.bias",
+                                  "vad.out.weight", "vad.out.bias"}) {
+            const auto values = model->source->require_f32(name);
+            engine::test::require(!values.empty(), name);
+            for (const float value : values) engine::test::require(std::isfinite(value), name);
+        }
+    }
+}
+
+void test_tdt_budget() {
+    using namespace engine::community_models::parakeet_tdt;
+    ParakeetConfig cfg;
+    cfg.max_symbols_per_step = 2;
+    TdtFrameCursor stock(cfg, 2);
+    cfg.ultra = true;
+    TdtFrameCursor ultra(cfg, 2);
+    for (int i = 0; i < 2; ++i) {
+        stock.advance(false, 0);
+        ultra.advance(false, 0);
+    }
+    engine::test::require(stock.frame() == 1 && ultra.frame() == 0, "only stock forces local advance");
+    ultra.advance(true, 0);
+    engine::test::require(ultra.frame() == 1 && ultra.active(), "zero-duration blank advances Ultra");
+    ultra.advance(false, 0);
+    engine::test::require(ultra.frame() == 1 && !ultra.active(), "blank consumes one global iteration");
+    stock.advance(false, 0);
+    stock.advance(false, 0);
+    engine::test::require(stock.frame() == 2 && !stock.active(), "stock resets budget per frame");
 }
 
 // Fused and halved encoder matrices keep an F16 or Q8_0 package type, and their values.
@@ -440,6 +512,8 @@ int main() {
     if (!std::filesystem::create_directory(root)) return 1;
     try {
         test_config(root);
+        test_ultra(root);
+        test_tdt_budget();
         test_weight_storage(root);
         test_token_duration_timestamps();
         test_stateless_punctuation();

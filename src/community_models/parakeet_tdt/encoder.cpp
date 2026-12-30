@@ -328,6 +328,7 @@ struct ParakeetFastConformerEncoderRuntime::Graph {
     engine::core::TensorValue keep_mask;
     engine::core::TensorValue attention_mask, attention_keys;
     engine::core::TensorValue output;
+    ggml_tensor * vad_probabilities = nullptr;
 };
 
 ParakeetFastConformerEncoderRuntime::ParakeetFastConformerEncoderRuntime(
@@ -343,6 +344,9 @@ ParakeetFastConformerEncoderRuntime::ParakeetFastConformerEncoderRuntime(
       use_flash_attention_(use_flash_attention) {
     if (assets_ == nullptr || weights_ == nullptr) {
         throw std::runtime_error("Parakeet TDT encoder requires assets and weights");
+    }
+    if (assets_->config.ultra != weights_->encoder.vad.has_value()) {
+        throw std::runtime_error("Parakeet Ultra VAD weights do not match the model variant");
     }
 }
 
@@ -430,6 +434,23 @@ void ParakeetFastConformerEncoderRuntime::ensure_graph(int64_t input_frames, int
             static_cast<int>(k), static_cast<int>(s), 1})
             .build(ctx, graph->input, enc_weights.subsampling, {graph->mask1, graph->mask2, graph->mask3});
     }
+    if (enc_weights.vad) {
+        const auto & vad = *enc_weights.vad;
+        auto speech = modules::LinearModule({1024, 128, true}).build(ctx, x, vad.projection);
+        speech = modules::SiluModule().build(ctx, speech);
+        // Projection bias must not enter the last two real context windows via bucket padding.
+        speech = modules::MaskingModule().build(ctx, speech, graph->keep_mask);
+        speech = core::wrap_tensor(ggml_pad_ext(ctx.ggml, speech.tensor, 0, 0, 2, 2, 0, 0, 0, 0),
+            core::TensorShape::from_dims({1, stage3_frames + 4, 128}));
+        modules::Conv1dConfig context{128, 128, 5, 1, 0, 1, true};
+        context.impl = modules::Conv1dImpl::PerTap;
+        speech = modules::Conv1dModule(context).build(ctx, speech, vad.context, modules::Conv1dLayout::ChannelsLast);
+        speech = modules::SiluModule().build(ctx, speech);
+        speech = modules::LinearModule({128, 1, true}).build(ctx, speech, vad.output);
+        graph->vad_probabilities = ggml_sigmoid(ctx.ggml, speech.tensor);
+        ggml_set_output(graph->vad_probabilities);
+        ggml_build_forward_expand(encoder.graph(), graph->vad_probabilities);
+    }
     if (enc_weights.input_block) x = enc_weights.input_block->build(ctx, x, graph->keep_mask);
 
     for (int64_t layer = 0; layer < enc.layers; ++layer) {
@@ -478,12 +499,20 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
         throw std::runtime_error("Parakeet TDT encoder requires positive frontend shape");
     }
     const auto wall_start = Clock::now();
+    if (assets_->config.ultra &&
+        (features.feature_dim != assets_->config.frontend.feature_size ||
+         features.valid_frames < 0 || features.valid_frames > features.frames ||
+         features.values.size() % features.feature_dim != 0 ||
+         features.values.size() / features.feature_dim != static_cast<size_t>(features.frames))) {
+        throw std::runtime_error("Parakeet Ultra frontend frame count or shape mismatch");
+    }
     ensure_graph(features.frames, features.feature_dim);
     auto & graph = *graph_;
 
     const auto & enc = assets_->config.encoder;
     std::vector<float> input_scratch(static_cast<size_t>(graph.input_frames * graph.feature_dim), 0.0f);
-    for (int64_t t = 0; t < features.frames; ++t) {
+    const int64_t input_rows = assets_->config.ultra ? features.valid_frames : features.frames;
+    for (int64_t t = 0; t < input_rows; ++t) {
         for (int64_t f = 0; f < features.feature_dim; ++f) {
             input_scratch[static_cast<size_t>(t * graph.feature_dim + f)] =
                 features.values[static_cast<size_t>(t * features.feature_dim + f)];
@@ -491,7 +520,10 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
     }
     engine::core::write_tensor_f32(graph.input, input_scratch);
 
-    auto conv_out = [&enc](int64_t in) { return (in + 2 - enc.subsampling_kernel) / enc.subsampling_stride + 1; };
+    auto conv_out = [&](int64_t in) {
+        if (assets_->config.ultra && in == 0) return int64_t{0};
+        return (in + 2 - enc.subsampling_kernel) / enc.subsampling_stride + 1;
+    };
     const int64_t valid1 = std::min<int64_t>(graph.mask1.shape.dims[1], conv_out(features.valid_frames));
     const int64_t valid2 = std::min<int64_t>(graph.mask2.shape.dims[1], conv_out(valid1));
     const int64_t valid3 = std::min<int64_t>(graph.encoded_frames, conv_out(valid2));
@@ -552,6 +584,24 @@ ParakeetEncodedAudio ParakeetFastConformerEncoderRuntime::encode(
     out.frames = graph.encoded_frames;
     out.valid_frames = valid3;
     out.hidden_size = graph.decoder_hidden;
+    if (assets_->config.ultra) {
+        auto * probabilities = graph.vad_probabilities;
+        if (!probabilities || probabilities->type != GGML_TYPE_F32 || !ggml_is_contiguous(probabilities) ||
+            ggml_nelements(probabilities) != graph.encoded_frames ||
+            valid3 != (features.valid_frames + 7) / 8) {
+            throw std::runtime_error("Parakeet Ultra VAD output shape mismatch");
+        }
+        out.vad_probabilities.resize(static_cast<size_t>(valid3), std::numeric_limits<float>::quiet_NaN());
+        if (valid3 > 0) {
+            ggml_backend_tensor_get(probabilities, out.vad_probabilities.data(), 0,
+                out.vad_probabilities.size() * sizeof(float));
+        }
+        for (float probability : out.vad_probabilities) {
+            if (!std::isfinite(probability) || probability < 0.0f || probability > 1.0f) {
+                throw std::runtime_error("Invalid Parakeet Ultra VAD probability");
+            }
+        }
+    }
     debug::timing_log_scalar("parakeet_tdt.encoder_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
     debug::trace_log_scalar("parakeet_tdt.encoder.valid_frames", valid3);
     return out;

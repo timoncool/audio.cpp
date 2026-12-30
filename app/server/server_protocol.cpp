@@ -1011,6 +1011,7 @@ bool stream_event_has_output(const engine::runtime::StreamEvent &event, bool inc
           !event.partial_text->text.empty()) ||
          (event.partial_text_snapshot.has_value() &&
           !event.partial_text_snapshot->text.empty()) ||
+         event.native_vad.has_value() ||
          event.audio_output.has_value() || !event.named_audio_outputs.empty() ||
          (include_artifacts && !event.output_artifacts.empty());
 }
@@ -1126,6 +1127,30 @@ diarization_event_json(const std::vector<engine::runtime::SpeakerTurn> &turns,
   return out.str();
 }
 
+static std::string native_vad_json(const engine::runtime::NativeVad &track) {
+  if (track.sample_rate <= 0 || track.hop_samples <= 0 ||
+      track.start_sample < 0 || track.valid_samples < 0) {
+    throw std::runtime_error("invalid native VAD timeline");
+  }
+  std::ostringstream json;
+  json << "{\"sample_rate\":" << track.sample_rate
+       << ",\"hop_samples\":" << track.hop_samples
+       << ",\"start_sample\":" << track.start_sample
+       << ",\"valid_samples\":" << track.valid_samples
+       << ",\"probabilities\":[" << std::setprecision(std::numeric_limits<float>::max_digits10);
+  bool first = true;
+  for (const float value : track.probabilities) {
+    if (!std::isfinite(value) || value < 0 || value > 1) {
+      throw std::runtime_error("invalid native VAD probability");
+    }
+    if (!first) json << ",";
+    json << value;
+    first = false;
+  }
+  json << "]}";
+  return json.str();
+}
+
 // Transcript detail arrays shared by /v1/tasks/run and
 // /v1/audio/transcriptions. ASR models that produce timestamps populate only
 // these fields, so a route that omits them silently discards work the model
@@ -1135,6 +1160,10 @@ static void
 write_transcript_detail_fields_with(std::ostringstream &out,
                                     const engine::runtime::TaskResult &result,
                                     FieldFn field) {
+  if (result.native_vad) {
+    field("native_vad");
+    out << native_vad_json(*result.native_vad);
+  }
   if (!result.speech_segments.empty()) {
     field("segments");
     out << "[";
@@ -1297,6 +1326,10 @@ std::optional<std::string> DetailStreamEvents::words_delta(size_t settled) {
 std::vector<std::string> DetailStreamEvents::events(const engine::runtime::StreamEvent &event) {
   using Kind = engine::runtime::VoiceActivityEvent::Kind;
   std::vector<std::string> out;
+  if (event.native_vad) {
+    out.push_back("{\"type\":\"transcript.vad.delta\",\"native_vad\":" +
+                  native_vad_json(*event.native_vad) + "}");
+  }
   if (const auto &words = event.word_timestamps; !words.empty()) {
     // Sessions append committed words or republish their whole word list. The last word of a whole list may
     // still grow or move while the decoder works on it, unless the session says every word is final, so it
@@ -1544,6 +1577,10 @@ std::string stream_event_json(const engine::runtime::StreamEvent &event,
     field("partial_text");
     out << "{\"text\":" << json_quote(event.partial_text->text)
         << ",\"language\":" << json_quote(event.partial_text->language) << "}";
+  }
+  if (event.native_vad) {
+    field("native_vad");
+    out << native_vad_json(*event.native_vad);
   }
   if (event.partial_text_snapshot.has_value()) {
     field("partial_text_snapshot");

@@ -12,6 +12,7 @@
 #include "engine/community_models/parakeet_tdt/predictor.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace engine::community_models::parakeet_tdt {
@@ -36,10 +37,17 @@ struct ParakeetFastConformerLayerWeights {
     engine::modules::NormWeights norm_out;
 };
 
+struct ParakeetUltraVadWeights {
+    modules::LinearWeights projection;
+    modules::Conv1dWeights context;
+    modules::LinearWeights output;
+};
+
 struct ParakeetFastConformerWeights {
     modules::DepthwiseConvSubsamplingWeights subsampling;
     std::shared_ptr<const EncoderInputBlock> input_block;  // optional, family-specific
     std::vector<ParakeetFastConformerLayerWeights> layers;
+    std::optional<ParakeetUltraVadWeights> vad;
 };
 
 struct ParakeetTDTDecoderWeights {

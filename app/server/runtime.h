@@ -109,6 +109,9 @@ private:
         // Whether the model is in memory. The session can be null while this is
         // true: discard_session() keeps the model for the next request.
         std::atomic<bool> loaded{false};
+        // Snapshot for /v1/models. The load lease may be unavailable while
+        // reporting status, so never dereference the mutable model here.
+        std::atomic<bool> native_vad{false};
         // Steady-clock ms of the most recent load or run of this model. Orders
         // eviction when max_loaded_models forces an unload: the least recently
         // used idle model goes first.

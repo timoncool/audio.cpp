@@ -397,6 +397,7 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=nano -F file
 | GigaAM v4 / Multilingual (`gigaam_asr`) | Offline; streaming only on checkpoints with streaming contexts | Only Multilingual-v2 uses language embeddings (e.g. `ru-en`); v4 does not force a language. No hotwords. `return_timestamps` uses token emission frames. `endpoint_silence_ms` is streaming-only; `future_context_ms` is a session setting, not a request option. |
 | Nemotron (`nemotron_asr`) | Offline or streaming; live mono 16 kHz PCM | Language prompt dictionary, not hotword biasing. `lookahead_tokens` must be in checkpoint metadata (published values 0, 3, 6, 13); `return_timestamps` is advisory. |
 | Parakeet-TDT 0.6B v3 (`parakeet_tdt`) | Offline or buffered streaming | Automatic language detection, no forced language, hotwords or configurable lookahead. Word timestamps are always returned by the decoder. |
+| Parakeet Ultra (`parakeet_tdt`, `parakeet_tdt.require_ultra=true`) | Offline or buffered streaming, not a causal encoder | Verified TDT Ultra GGUF only. Native activity head and words, no forced language. Window sizes in multiples of 80 ms. `audio_chunk_mode=vad` uses this head instead of an external model. |
 | Phonon-2 (`phonon2_asr`) | Offline or phrase-based streaming | English, no language selection. Up to 25 hotwords, `hotwords_score` 0–100. Word timestamps are always returned by the decoder. |
 | Smart Turn v3.2 (`smart_turn`) | Offline mono 16 kHz via `/v1/tasks/run`, not transcription | `threshold` 0–1; `smart_turn.v1` returns probability and complete, no language or words. |
 
@@ -530,6 +531,7 @@ does the same for live PCM.
 |---|---|---|
 | `transcript.text.delta` / `transcript.text.partial` | as on the plain stream | unchanged |
 | `transcript.words.delta` | the model settles words while it decodes | `index` (where these words start in the final `words`), `words`: `word`, `start`, `end` (seconds), `start_sample`, `end_sample`, `confidence`; plus `sample_rate` |
+| `transcript.vad.delta` | a native activity head has processed a new range, even in silence | `native_vad` for that range only, in the same format as the final track |
 | `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped` | the model reports voice activity (endpointing) | `audio_start_ms` / `audio_end_ms`, `sample`, `sample_rate` |
 | `transcript.text.segment` | the model closes a segment (endpointing) | `id` (`seg_<n>`, the index in the final `segments`), `start`, `end`, `start_sample`, `end_sample`, `confidence`, `text` where the segment carries it (Kroko's do not), `sample_rate` |
 | `transcript.text.done` | at the end (ASR models) | `text`, then `language`, `segments`, `speaker_turns`, `words` and `sample_rate` exactly as in the response above (only what the model produced), and `timing` (`ttft_ms`) |
@@ -539,6 +541,15 @@ events and a final `diarization.done` with the complete `speaker_turns`, `sample
 ([format](#post-v1audiotranscriptionslive)), not `transcript.text.done`.
 
 The event names are OpenAI's (Transcriptions: `transcript.text.segment`; Realtime: `input_audio_buffer.speech_*`);
+Parakeet Ultra adds `native_vad` to the file details and final `transcript.text.done`.
+The raw speech probabilities are not endpoint decisions. In its own 16 kHz clock,
+`start_sample` is the absolute start (zero for the final track), `valid_samples`
+is the length, and `hop_samples` is 1280. Value i of `probabilities` starts at
+`start_sample + i * hop_samples`. The last incomplete 160-sample mel hop has no
+feature: there are ceil(floor(valid_samples / 160) / 8) values. Overlap and bucket
+padding are excluded. Replace provisional ranges with the complete final track.
+No `native_vad` field is synthesized for v3 or other models without that head.
+
 `transcript.words.delta` has no OpenAI counterpart. `confidence` is the model's value as in the response above (0 when
 the model gives none).
 
