@@ -21,10 +21,13 @@ The JSON contract is maintained alongside the handlers. Regenerate this referenc
 - [GET /health](#get-health)
 - [GET /v1/models](#get-v1models)
 - [POST /v1/audio/speech](#post-v1audiospeech)
+- [POST /v1/audio/speech/live/control](#post-v1audiospeechlivecontrol)
 - [POST /v1/audio/speech/live](#post-v1audiospeechlive)
 - [POST /v1/audio/transcriptions](#post-v1audiotranscriptions)
 - [POST /v1/audio/transcriptions/details](#post-v1audiotranscriptionsdetails)
 - [POST /v1/batches/transcriptions](#post-v1batchestranscriptions)
+- [POST /v1/audio/vad](#post-v1audiovad)
+- [POST /v1/audio/language](#post-v1audiolanguage)
 - [POST /v1/audio/alignments](#post-v1audioalignments)
 - [POST /v1/audio/transcriptions/live](#post-v1audiotranscriptionslive)
 - [POST /v1/audio/transcriptions/live/details](#post-v1audiotranscriptionslivedetails)
@@ -222,7 +225,7 @@ curl -N http://127.0.0.1:8080/v1/audio/speech \
   }'
 ```
 
-The SSE stream emits `speech.audio.delta` events with base64 PCM chunks, then `speech.audio.done`, then `data: [DONE]`. When the model names the piece an event carries, the event has an extra `"chunk":"<name>"` field next to `audio` (for Audio8 TTS `chunk_<i>` per text chunk, or `chunk_<i>_<j>` with `stream_chunk_frames`); events of models that name nothing have no `chunk` field, and clients that do not know it can ignore it. VoxCPM2 streaming requires `retry_badcase=false` because retrying a completed bad case is an offline-only behavior. Set `"stream_format": "audio"` with `"response_format": "pcm"` to receive raw PCM bytes over chunked transfer encoding instead.
+The SSE stream emits `speech.audio.delta` events with base64 PCM chunks, then `speech.audio.done`, then `data: [DONE]`. VoxCPM2 streaming requires `retry_badcase=false` because retrying a completed bad case is an offline-only behavior. Set `"stream_format": "audio"` with `"response_format": "pcm"` to receive raw PCM bytes over chunked transfer encoding instead.
 
 Some versions of the optional `mp3_encode` frontend reject `response_format=pcm`
 before the core handler. If this example returns that frontend error, use a
@@ -284,6 +287,38 @@ Each frame is `data: <JSON>` followed by a blank line. See the operation descrip
 - [SpeechDone](#schema-speechdone)
 - [StreamError](#schema-streamerror)
 
+## `POST /v1/audio/speech/live/control`
+
+Same origin only. Never redirect credentials, log them or put them in a URL or JSON. No query. Send one flat JSON object (8192 bytes maximum), one control at a time. Echo session_id, epoch and current reply_id. Control seq starts at 1 per session, independent of SSE seq; increment only after control.ack. played_frames advances strictly. interrupt_output includes the final count (may equal the latest acknowledgement); stop playback and discard buffered audio. Counts are actually played mono sample frames at output rate from the start of this reply only. The server adds the previously retained prefix once and trims the chat to that boundary. resume_output addresses the interrupted reply and returns a new reply_id starting at zero. The microphone continues while muted. A tool_result is allowed only when advertised and only once for the current outstanding call_id. Haru rejects it. Nothing is executed externally. Invalid JSON (400), credentials (403), stale or impossible controls (409), busy (429) and timeout (503) do not advance seq. Authority ends on EOF, disconnect or failure.
+
+### Parameters
+
+| Name | Location | Required | Type | Description |
+|---|---|---|---|---|
+| `X-Studio-Duplex-Token` | header | Yes | string |  |
+
+### Request: `application/json`
+
+Schema: any or any or any. Body required: yes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `session_id` | string | Yes |  |
+| `epoch` | integer | Yes | Minimum: `1`. Maximum: `9007199254740991`. |
+| `reply_id` | string | Yes | Maximum length: `32`. |
+| `seq` | integer | Yes | Minimum: `1`. Maximum: `9007199254740991`. |
+| `op` | string | Yes | Values: `["played_frames", "interrupt_output", "resume_output", "tool_result"]`. |
+| `played_frames` | integer | No | Minimum: `0`. Maximum: `9007199254740991`. |
+| `call_id` | string | No | Maximum length: `128`. |
+| `result` | string | No | Maximum length: `4096`. |
+
+### Responses
+
+| Status | Content type | Schema | Description |
+|---|---|---|---|
+| 200 | `application/json` | object | Applied by the owner, not merely queued. control.ack echoes seq, op and any call_id, with current reply_id and reply-local played_frames. Rejections use HTTP errors with type control.rejected. |
+| default | `application/json` | [Error](#schema-error) | Error. Status depends on the handler and when the failure occurs; see the introduction. |
+
 ## `POST /v1/audio/speech/live`
 
 `POST /v1/audio/speech/live` is the live-ingest variant for speech-to-speech models: the request body is raw PCM sent with `Transfer-Encoding: chunked`, and the response can emit audio while the input stream is still open. `input` is the text a text-to-speech model speaks and is required for it. A speech-to-speech or voice-conversion entry (task `s2s`, `vc` or `svc`) takes it as an optional prompt, such as PersonaPlex's persona prompt or the system prompt of LFM2.5-Audio or LFM3-Audio, and without it the model uses its default. The route's `speech.audio.done` timing reports `ttft_ms` only when first output audio occurs after the input stream ends. If output audio starts before the input stream closes, `ttft_ms` is `null`, `first_audio_before_input_end=true`, and `overlap_ms` reports how much earlier the first output arrived. `request_start_to_first_audio_ms` is also included for transport diagnostics.
@@ -309,6 +344,7 @@ See [live transcription](#post-v1audiotranscriptionslive) for live_ingest config
 
 | Name | Location | Required | Type | Description |
 |---|---|---|---|---|
+| `X-Studio-Duplex-Protocol` | header | No | string | Explicit opt-in only, SSE with sample_rate=24000, mono s16le. Requires a capable active streaming chat session (Haru-4B, not IQ). Incompatible negotiation fails without credentials. Omit for unchanged legacy behavior. |
 | `model` | query | Yes | string | Registered streaming model ID. |
 | `sample_rate` | query | No | integer | Declared PCM sample rate. Default: `16000`. Minimum: `1000`. Maximum: `384000`. |
 | `channels` | query | No | integer | Interleaved channel count. Default: `1`. Minimum: `1`. Maximum: `16`. |
@@ -345,9 +381,18 @@ Schema: string. Body required: yes.
 
 | Status | Content type | Schema | Description |
 |---|---|---|---|
-| 200 | `text/event-stream` | string | Live speech response. |
-| 200 | `application/octet-stream` | string | Live speech response. |
+| 200 | `text/event-stream` | string | Live speech response. Only after duplex negotiation: no-store; require exactly one matching protocol and one nonempty token before consuming SSE. Keep the token private to this stream handle. session.started contains session_id and epoch only. reply.started, speech.text.delta (if requested), speech.audio.delta, audio.end (frames) and reply.done (reason interrupted, final or eof) carry reply_id and increasing SSE seq. input_frame counts consumed mono input samples, opening marks prompt output before input, sample_rate is the output rate, frame_index is the zero-based reply-local sample offset of an audio delta. Boundaries from controls are transport segments, delivered before the next PCM output or at EOF. Silent steps are not errors. Only tool-capable sessions may emit yield and tool_call (call_id, name, arguments); Haru has neither. Only stream EOF produces speech.audio.done (timing null if silent) and [DONE]. |
+| 200 | `application/octet-stream` | string | Live speech response. Only after duplex negotiation: no-store; require exactly one matching protocol and one nonempty token before consuming SSE. Keep the token private to this stream handle. session.started contains session_id and epoch only. reply.started, speech.text.delta (if requested), speech.audio.delta, audio.end (frames) and reply.done (reason interrupted, final or eof) carry reply_id and increasing SSE seq. input_frame counts consumed mono input samples, opening marks prompt output before input, sample_rate is the output rate, frame_index is the zero-based reply-local sample offset of an audio delta. Boundaries from controls are transport segments, delivered before the next PCM output or at EOF. Silent steps are not errors. Only tool-capable sessions may emit yield and tool_call (call_id, name, arguments); Haru has neither. Only stream EOF produces speech.audio.done (timing null if silent) and [DONE]. |
 | default | `application/json` | [Error](#schema-error) | Error. Status depends on the handler and when the failure occurs; see the introduction. |
+
+Response headers (200):
+
+- `X-Studio-Duplex-Protocol`: Negotiated protocol for the live duplex session.
+- `X-Studio-Duplex-Token`: Private, per-session control token. Do not log it.
+- `X-Studio-Duplex-Capabilities`: Haru-4B: played_frames,interrupt_output,resume_output
+- `X-Studio-Duplex-Input-Rate`: Input PCM sample rate in Hz.
+- `X-Studio-Duplex-Output-Rate`: Output PCM sample rate in Hz.
+- `Cache-Control`: no-store for duplex
 
 ### SSE event payloads
 
@@ -382,33 +427,6 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions \
 
 `file` and `model` are required; `language` is optional. Uploaded WAV bytes are decoded in memory and are not written to a temporary file. In builds configured with `-DAUDIOCPP_BUILD_SERVER_FRONTENDS=ON -DAUDIOCPP_SERVER_FRONTENDS_DIR=external/audio.cpp-server-frontends -DAUDIOCPP_SERVER_FRONTEND_MODULES=audio_decode`, the frontend also accepts MP3 and FLAC input for this route, decodes it to a temporary WAV, and forwards that normalized request to the same core transcription handler.
 
-Pass model request parameters as `options` (JSON object, multipart field containing a JSON object,
-or URL-encoded JSON on `/live`). Use `prompt` or `text` for recognition context, not both.
-For example, with a registered Cohere Nano model:
-
-```bash
-curl http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=nano -F file=@input.wav \
-  -F language=en -F 'options={"hotwords":["New York","Kyiv"],"hotwords_score":3,"return_timestamps":true}'
-```
-
-| Profile / family | Input and mode | Language, dictionary and time |
-| --- | --- | --- |
-| Cohere Transcribe 2.0 / Nano (`cohere_asr2`, not `cohere_asr`) | WAV offline or streaming, live PCM; forced alignment offline only | `language` code or auto; `transcript_mode` verbatim/clean; ASR `hotwords` comma-separated or JSON string list (up to 512), `hotwords_score` 0–10. Optional `return_timestamps`; streaming partial interval `streaming_partial_interval_sec` 0 or 0.02–5. |
-| GigaAM v4 / Multilingual (`gigaam_asr`) | Offline; streaming only on checkpoints with streaming contexts | Only Multilingual-v2 uses language embeddings (e.g. `ru-en`); v4 does not force a language. No hotwords. `return_timestamps` uses token emission frames. `endpoint_silence_ms` is streaming-only; `future_context_ms` is a session setting, not a request option. |
-| Nemotron (`nemotron_asr`) | Offline or streaming; live mono 16 kHz PCM | Language prompt dictionary, not hotword biasing. `lookahead_tokens` must be in checkpoint metadata (published values 0, 3, 6, 13); `return_timestamps` is advisory. |
-| Parakeet-TDT 0.6B v3 (`parakeet_tdt`) | Offline or buffered streaming | Automatic language detection, no forced language, hotwords or configurable lookahead. Word timestamps are always returned by the decoder. |
-| Parakeet Ultra (`parakeet_tdt`, `parakeet_tdt.require_ultra=true`) | Offline or buffered streaming, not a causal encoder | Verified TDT Ultra GGUF only. Native activity head and words, no forced language. Window sizes in multiples of 80 ms. `audio_chunk_mode=vad` uses this head instead of an external model. |
-| Phonon-2 (`phonon2_asr`) | Offline or phrase-based streaming | English, no language selection. Up to 25 hotwords, `hotwords_score` 0–100. Word timestamps are always returned by the decoder. |
-| Smart Turn v3.2 (`smart_turn`) | Offline mono 16 kHz via `/v1/tasks/run`, not transcription | `threshold` 0–1; `smart_turn.v1` returns probability and complete, no language or words. |
-
-SAVA is not a Smart Turn alias: it needs its own verified input preprocessing, checkpoint loader,
-inference and output schema. Neither buffered Parakeet-TDT nor Nemotron establishes support for Unified
-0.6B: verify the encoder context/cache layout, decoder and tokenizer, and all six latency configurations
-against that checkpoint before registering it. No SAVA or Unified mapping is provided here.
-
-Plain transcription keeps its text and timing format. For words use `/details` (or `/live/details`);
-divide sample offsets by the returned input sample rate. Dictionary and language options are per request.
-
 For streaming-capable ASR models configured with `mode: "streaming"`, pass `stream=true` to receive OpenAI-style transcription SSE:
 
 ```bash
@@ -433,6 +451,30 @@ their existing event behavior. See [Phonon-2](../../docs/models/phonon2_asr.md).
 recording is sent first, and the deltas describe decoding it. It can shorten
 time to the first transcript on long audio, but nothing appears during the
 upload. To send audio incrementally, use [live transcription](#post-v1audiotranscriptionslive).
+
+Pass model request parameters as `options` (JSON object, multipart field containing a JSON object,
+or URL-encoded JSON on `/live`). Use `prompt` or `text` for recognition context, not both.
+For example, with a registered Cohere Nano model:
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=nano -F file=@input.wav \
+  -F language=en -F 'options={"hotwords":["New York","Kyiv"],"hotwords_score":3,"return_timestamps":true}'
+```
+
+| Profile / family | Input and mode | Language, dictionary and time |
+| --- | --- | --- |
+| Cohere Transcribe 2.0 / Nano (`cohere_asr2`, not `cohere_asr`) | WAV offline or streaming, live PCM; forced alignment offline only | `language` code or auto; `transcript_mode` verbatim/clean; ASR `hotwords` comma-separated or JSON string list (up to 512), `hotwords_score` 0–10. Optional `return_timestamps`; streaming partial interval `streaming_partial_interval_sec` 0 or 0.02–5. |
+| GigaAM v4 / Multilingual (`gigaam_asr`) | Offline; streaming only on checkpoints with streaming contexts | Only Multilingual-v2 uses language embeddings (e.g. `ru-en`); v4 does not force a language. No hotwords. `return_timestamps` uses token emission frames. `endpoint_silence_ms` is streaming-only; `future_context_ms` is a session setting, not a request option. |
+| Nemotron (`nemotron_asr`) | Offline or streaming; live mono 16 kHz PCM | Language prompt dictionary, not hotword biasing. `lookahead_tokens` must be in checkpoint metadata (published values 0, 3, 6, 13); `return_timestamps` is advisory. |
+| Parakeet-TDT 0.6B v3 (`parakeet_tdt`) | Offline or buffered streaming | Automatic language detection, no forced language. Pass a JSON array of `hotwords` to rerank non-blank pieces without changing duration logits. Word timestamps are always returned by the decoder. |
+| Parakeet Ultra (`parakeet_tdt`, `parakeet_tdt.require_ultra=true`) | Offline or buffered streaming, not a causal encoder | Verified TDT Ultra GGUF only. Native activity head and words, no forced language. Window sizes in multiples of 80 ms. `audio_chunk_mode=vad` uses this head instead of an external model. |
+| Phonon-2 (`phonon2_asr`) | Offline or phrase-based streaming | English, no language selection. Up to 25 hotwords, `hotwords_score` 0–100. Word timestamps are always returned by the decoder. |
+| Smart Turn v3.2 (`smart_turn`) | Offline mono 16 kHz via `/v1/tasks/run`, not transcription | `threshold` 0–1; `smart_turn.v1` returns probability and complete, no language or words. |
+| Nemotron Labs Unified (`parakeet_tdt.require_unified=true`) | Offline or buffered streaming | Source language prompt or auto. Six trained streaming windows with 5.6 s left context and (chunk/right) ms 1040/1040, 560/560, 160/400, 80/240, 80/160, 80/80. No translation or inferred language claim. |
+| SAVA (`sava`) | Separate `turn` session via `/v1/audio/vad` | Streaming speech and turn scores. Not an ASR model. |
+
+Plain transcription keeps its text and timing format. For words use `/details` (or `/live/details`);
+divide sample offsets by the returned input sample rate. Dictionary and language options are per request.
 
 ### Request: `application/json`
 
@@ -761,6 +803,49 @@ Up to 16 streams per model are held in this server process. Unloading the
 model discards streams. Unknown continuations are rejected; after an error
 or disconnect start a new recording with `reset=true`.
 
+### SAVA
+
+SAVA scores mono 16 kHz audio every 640 samples (40 ms). Register a
+`sava` model with task `turn`, mode `streaming` and the original
+`sava-F16.gguf` or `sava-Q8_0.gguf`. This model detects activity and
+the end of a conversational turn. It does not transcribe or label speakers.
+
+Use `POST /v1/audio/vad` with the same multipart fields and stream lifecycle
+as Silero. For example:
+
+```sh
+curl http://127.0.0.1:8080/v1/audio/vad -F model=sava -F stream_id=mic1 -F reset=true -F file=@start.wav
+curl http://127.0.0.1:8080/v1/audio/vad -F model=sava -F stream_id=mic1 -F flush=true -F file=@end.wav
+```
+
+The `sava.v1` reply has two independent arrays. `turn[i]` refers to frame
+`first_frame + i`. `speech[j]` refers to frame `speech_first_frame + j`.
+Speech trails the turn head by `speech_lookahead_frames` (three frames).
+Match by these absolute frame indices; do **not** shift the speech track again.
+`input_samples` counts the real samples received so far. A flush emits one
+last turn for a nonempty tail and drains outstanding speech scores. Do not
+append synthetic silence or count padding as audio.
+
+### Request: `multipart/form-data`
+
+Schema: object. Body required: yes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | string | Yes |  |
+| `file` | string | No |  |
+| `stream_id` | string | No |  |
+| `reset` | string | No |  |
+| `flush` | string | No |  |
+| `cancel` | string | No |  |
+
+### Responses
+
+| Status | Content type | Schema | Description |
+|---|---|---|---|
+| 200 | `application/json` | object or object or object | Successful response. |
+| default | `application/json` | [Error](#schema-error) | Error. Status depends on the handler and when the failure occurs; see the introduction. |
+
 ## `POST /v1/audio/language`
 
 Use a full build or include `voxlingua107` in a custom model set.
@@ -790,6 +875,23 @@ The `embedding_model.` tensors use ECAPA Blocks layout (1024 channels,
 The classifier uses `classifier.hidden.{weight,bias}` (512 by 256), LeakyReLU
 (0.01), then `classifier.output.{weight,bias}` (107 by 512), also with
 normalization folded. Raw training checkpoints are not accepted.
+
+### Request: `multipart/form-data`
+
+Schema: object. Body required: yes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | string | Yes |  |
+| `file` | string | Yes |  |
+| `allowed` | string | No |  |
+
+### Responses
+
+| Status | Content type | Schema | Description |
+|---|---|---|---|
+| 200 | `application/json` | object | Successful response. |
+| default | `application/json` | [Error](#schema-error) | Error. Status depends on the handler and when the failure occurs; see the introduction. |
 
 ## `POST /v1/audio/alignments`
 
@@ -1089,23 +1191,6 @@ speaker of a voice conversion, without the server having to store it on disk.
 A malformed `voice_ref`, or inline data that is not a readable WAV, returns HTTP 400. CLI request files and the batch and
 stream endpoints share this request format, so they accept it too.
 
-For a streaming `nemotron_3_diar` session with a Q8_0 GGUF, send mono 16 kHz
-audio to `/v1/tasks/stream` with `request.options.return_diarization_state=true`.
-Keep the final `diarization_state` artifact with id `nemotron_3_diar.replay`.
-To continue, pass it in `request.artifacts` with **only new audio**, starting
-at offset zero. Request another checkpoint to continue again. Schema 1 binds
-the GGUF contents, latency profile, session and decoding options and rate.
-Corruption checks are not authentication. The snapshot contains the original
-float PCM: treat it as private audio. Size and replay work grow with duration;
-the request body limit applies. Replay rebuilds the cache without flushing
-the prefix. Replace previous results with the complete new final timeline,
-since turns at the previous end may continue or change.
-
-The generic stream final result and transcription diarization SSE events
-also expose `speaker_turns_seconds` (speaker_id, start, end) in sample-turn
-order, including overlaps. `speaker_count` counts distinct IDs in that
-object, not the sum of counts across deltas.
-
 A result's artifacts (opaque payloads such as speaker embeddings or acoustic
 tokens) come back in an `artifacts` array. A request takes artifacts in the
 same shape, so a client can send what one result returned in a later request:
@@ -1242,6 +1327,23 @@ reading keeps the model busy until it reads or disconnects, as on streamed `/v1/
 `/v1/audio/transcriptions`, unless
 [`stream_send_timeout_ms`](README.md#stalled-streaming-clients) is set. The SSE response
 carries `X-Accel-Buffering: no`; a proxy in front of the server must not buffer it.
+
+For a streaming `nemotron_3_diar` session with a Q8_0 GGUF, send mono 16 kHz
+audio to `/v1/tasks/stream` with `request.options.return_diarization_state=true`.
+Keep the final `diarization_state` artifact with id `nemotron_3_diar.replay`.
+To continue, pass it in `request.artifacts` with **only new audio**, starting
+at offset zero. Request another checkpoint to continue again. Schema 1 binds
+the GGUF contents, latency profile, session and decoding options and rate.
+Corruption checks are not authentication. The snapshot contains the original
+float PCM: treat it as private audio. Size and replay work grow with duration;
+the request body limit applies. Replay rebuilds the cache without flushing
+the prefix. Replace previous results with the complete new final timeline,
+since turns at the previous end may continue or change.
+
+The generic stream final result and transcription diarization SSE events
+also expose `speaker_turns_seconds` (speaker_id, start, end) in sample-turn
+order, including overlaps. `speaker_count` counts distinct IDs in that
+object, not the sum of counts across deltas.
 
 ### Request: `application/json`
 

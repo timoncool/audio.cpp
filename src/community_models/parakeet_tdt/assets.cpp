@@ -9,12 +9,28 @@
 #include <algorithm>
 #include <cmath>
 #include <regex>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
 namespace engine::community_models::parakeet_tdt {
 namespace json = engine::io::json;
 namespace {
+
+void enable_vocabulary(ParakeetTDTAssets & assets) {
+    decoders::HotwordConfig policy;
+    policy.input = decoders::HotwordConfig::Input::Vocabulary;
+    policy.encoding = decoders::HotwordConfig::Encoding::ShortestPath;
+    policy.spoken_aliases = false;
+    policy.max_input_bytes = std::numeric_limits<int32_t>::max();
+    policy.max_states = std::numeric_limits<int32_t>::max();
+    std::vector<int32_t> excluded;
+    for (size_t i = 0; i < assets.special_token_ids.size(); ++i)
+        if (assets.special_token_ids[i]) excluded.push_back(static_cast<int32_t>(i));
+    assets.hotwords.emplace(assets.tokenizer->id_to_token(), policy,
+                            static_cast<int32_t>(assets.config.blank_token_id), std::move(excluded));
+}
 
 void validate_config(const ParakeetConfig & config) {
     if (config.model_type != "parakeet_tdt") {
@@ -66,22 +82,29 @@ const assets::transcribe_cpp::NameRules & subsampling_rules() {
     return rules;
 }
 
-std::shared_ptr<const assets::TensorSource> open_ultra_source(
-    const std::filesystem::path & path, const assets::GgufMetadata & metadata) {
+constexpr char unified_variant[] = "nemotron-labs-unified-asr-0.6b";
+
+void validate_native_file(const std::filesystem::path & path, const assets::GgufMetadata & metadata,
+                          const std::string & model) {
     if (metadata.require_string("general.architecture") != "parakeet" ||
         metadata.has("audiocpp.tensor_names") || metadata.has("audiocpp.tensor_ranks") ||
         metadata.has("audiocpp.tensor_shapes"))
-        throw std::runtime_error("Parakeet Ultra requires native Parakeet GGUF tensors");
+        throw std::runtime_error(model + " requires native Parakeet GGUF tensors");
 
     gguf_context_ptr header(gguf_init_from_file(path.string().c_str(), {true, nullptr}));
-    if (!header) throw std::runtime_error("Invalid Parakeet Ultra GGUF header");
+    if (!header) throw std::runtime_error("Invalid " + model + " GGUF header");
     const auto size = std::filesystem::file_size(path);
     const auto start = gguf_get_data_offset(header.get());
     for (int64_t i = 0; i < gguf_get_n_tensors(header.get()); ++i) {
         const auto offset = gguf_get_tensor_offset(header.get(), i);
         if (start > size || offset > size - start || gguf_get_tensor_size(header.get(), i) > size - start - offset)
-            throw std::runtime_error(std::string("Parakeet Ultra truncated tensor: ") + gguf_get_tensor_name(header.get(), i));
+            throw std::runtime_error(model + " truncated tensor: " + gguf_get_tensor_name(header.get(), i));
     }
+}
+
+std::shared_ptr<const assets::TensorSource> open_ultra_source(
+    const std::filesystem::path & path, const assets::GgufMetadata & metadata) {
+    validate_native_file(path, metadata, "Parakeet Ultra");
     static const auto rules = [] {
         auto result = subsampling_rules();
         result.emplace_back(std::regex(R"(^vad\.(proj|ctx|out)\.(weight|bias)$)"), "vad.$1.$2");
@@ -103,38 +126,149 @@ std::shared_ptr<const assets::TensorSource> open_ultra_source(
     return source;
 }
 
-void validate_ultra(const assets::GgufMetadata & metadata, const ParakeetConfig & config) {
+std::shared_ptr<const assets::TensorSource> open_unified_source(
+    const std::filesystem::path & path, const assets::GgufMetadata & metadata) {
+    validate_native_file(path, metadata, "Nemotron Unified");
+    static const auto rules = [] {
+        auto result = subsampling_rules();
+        result.emplace_back(std::regex(R"(^prompt\.mlp\.([02])\.(weight|bias)$)"), "prompt.mlp.$1.$2");
+        return result;
+    }();
+    auto source = assets::transcribe_cpp::open_renamed(path, rules);
+    const auto check = [&](const std::string & name, std::vector<int64_t> shape, ggml_type type = GGML_TYPE_F32) {
+        const auto tensor = source->require_metadata(name);
+        if (tensor.shape != shape || assets::ggml_type_for_tensor_dtype(tensor.dtype) != type)
+            throw std::runtime_error("Invalid Nemotron Unified tensor: " + name);
+    };
+    const auto linear = [&](const std::string & name, int64_t out, int64_t in) {
+        check(name + ".weight", {out, in}, GGML_TYPE_Q8_0);
+        check(name + ".bias", {out});
+    };
+    linear("prompt.mlp.0", 2048, 1152);
+    linear("prompt.mlp.2", 1024, 2048);
+    if (metadata.tensor_count() != 965 || metadata.require_int("general.file_type") != 7)
+        throw std::runtime_error("Expected Nemotron Unified Q8_0 with 965 tensors");
+    check("decoder.embedding.weight", {4096, 640}, GGML_TYPE_Q8_0);
+    for (const std::string layer : {"0", "1"}) {
+        check("decoder.lstm.weight_ih_l" + layer, {2560, 640}, GGML_TYPE_Q8_0);
+        check("decoder.lstm.weight_hh_l" + layer, {2560, 640}, GGML_TYPE_Q8_0);
+        check("decoder.lstm.bias_ih_l" + layer, {2560});
+    }
+    linear("decoder.decoder_projector", 640, 640);
+    linear("encoder_projector", 640, 1024);
+    linear("joint.head", 4096, 640);
+    linear("encoder.subsampling.linear", 1024, 4096);
+    for (int index : {0, 2, 3, 5, 6}) {
+        const auto name = "encoder.subsampling.layers." + std::to_string(index);
+        const bool pointwise = index == 3 || index == 6;
+        const int kernel = pointwise ? 1 : 3;
+        check(name + ".weight", {256, pointwise ? 256 : 1, kernel, kernel});
+        check(name + ".bias", {256});
+    }
+    for (int i = 0; i < 24; ++i) {
+        const auto prefix = "encoder.layers." + std::to_string(i) + ".";
+        for (const auto * norm : {"norm_feed_forward1", "norm_feed_forward2", "norm_conv",
+                                  "norm_self_att", "norm_out", "conv.norm"}) {
+            check(prefix + norm + ".weight", {1024});
+            check(prefix + norm + ".bias", {1024});
+        }
+        for (const auto * ff : {"feed_forward1", "feed_forward2"}) {
+            linear(prefix + ff + ".linear1", 4096, 1024);
+            linear(prefix + ff + ".linear2", 1024, 4096);
+        }
+        for (const auto * proj : {"q_proj", "k_proj", "v_proj", "o_proj"})
+            linear(prefix + "self_attn." + proj, 1024, 1024);
+        check(prefix + "self_attn.relative_k_proj.weight", {1024, 1024}, GGML_TYPE_Q8_0);
+        check(prefix + "self_attn.bias_u", {8, 128});
+        check(prefix + "self_attn.bias_v", {8, 128});
+        check(prefix + "conv.norm.running_mean", {1024});
+        check(prefix + "conv.norm.running_var", {1024});
+        check(prefix + "conv.pointwise_conv1.weight", {2048, 1024, 1}, GGML_TYPE_F16);
+        check(prefix + "conv.pointwise_conv1.bias", {2048});
+        check(prefix + "conv.pointwise_conv2.weight", {1024, 1024, 1}, GGML_TYPE_F16);
+        check(prefix + "conv.pointwise_conv2.bias", {1024});
+        check(prefix + "conv.depthwise_conv.weight", {1024, 1, 9});
+        check(prefix + "conv.depthwise_conv.bias", {1024});
+    }
+    return source;
+}
+
+void load_unified_prompts(const assets::GgufMetadata & metadata, ParakeetConfig & config) {
+    if (metadata.require_int("stt.parakeet.prompt.num_prompts") != 128 ||
+        metadata.require_int("stt.parakeet.prompt.hidden") != 2048 ||
+        metadata.require_string("stt.parakeet.prompt.field") != "target_lang" ||
+        metadata.require_string("stt.parakeet.prompt.activation") != "relu")
+        throw std::runtime_error("Unsupported Nemotron Unified prompt MLP");
+    config.auto_prompt = static_cast<int32_t>(metadata.require_int("stt.parakeet.prompt.auto_id", 127, 127));
+    const auto languages = metadata.require_string_array("general.languages");
+    const std::set<std::string> trained = {"bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr",
+        "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"};
+    if (languages.size() != trained.size() || std::set<std::string>(languages.begin(), languages.end()) != trained)
+        throw std::runtime_error("Expected 25 Nemotron Unified languages");
+    const auto keys = metadata.require_string_array("stt.parakeet.prompt.dictionary.locales");
+    const auto ids = metadata.require_int_array("stt.parakeet.prompt.dictionary.indices");
+    if (keys.size() != 118 || ids.size() != keys.size())
+        throw std::runtime_error("Invalid Nemotron Unified prompt dictionary length");
+    std::set<std::string> seen;
+    std::set<int64_t> slots{config.auto_prompt};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i].empty() || !seen.insert(keys[i]).second || ids[i] < 0 || ids[i] >= 128 ||
+            (keys[i] == "auto" && ids[i] != config.auto_prompt))
+            throw std::runtime_error("Invalid Nemotron Unified prompt entry: " + keys[i]);
+        if (trained.count(keys[i]) && !slots.insert(ids[i]).second)
+            throw std::runtime_error("Duplicate Nemotron Unified language slot: " + keys[i]);
+    }
+    if (slots.size() != trained.size() + 1)
+        throw std::runtime_error("Missing Nemotron Unified language prompt");
+    // The checkpoint also lists untrained locales. Only aliases of trained slots are usable.
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (slots.count(ids[i])) config.prompt_ids.emplace_back(keys[i], static_cast<int32_t>(ids[i]));
+}
+
+void validate_native_config(const assets::GgufMetadata & metadata, const ParakeetConfig & config) {
     const auto & enc = config.encoder;
-    if (metadata.tensor_count() != 703 || enc.hidden_size != 1024 || enc.intermediate_size != 4096 ||
+    const bool unified = config.unified;
+    if (enc.hidden_size != 1024 || enc.intermediate_size != 4096 ||
         enc.layers != 24 || enc.heads != 8 || enc.conv_kernel != 9 || enc.subsampling_channels != 256 ||
-        enc.max_position_embeddings != 5000 || config.decoder_hidden_size != 640 || config.vocab_size != 8193 ||
-        metadata.require_bool("stt.parakeet.encoder.use_bias") ||
-        metadata.require_bool("stt.parakeet.encoder.xscaling") ||
+        enc.max_position_embeddings != 5000 || config.decoder_hidden_size != 640 ||
+        config.vocab_size != (unified ? 4096 : 8193) ||
+        metadata.require_bool("stt.parakeet.encoder.use_bias") != unified ||
+        metadata.require_bool("stt.parakeet.encoder.xscaling") != unified ||
         metadata.require_int("stt.parakeet.encoder.att_context_left") != -1 ||
         metadata.require_int("stt.parakeet.encoder.att_context_right") != -1 ||
-        metadata.require_string("stt.parakeet.encoder.att_context_style") != "regular" ||
+        metadata.require_string("stt.parakeet.encoder.att_context_style") != (unified ? "chunked_limited_with_rc" : "regular") ||
         metadata.require_int("stt.parakeet.encoder.conv_context_left") != 4 ||
         metadata.require_int("stt.parakeet.encoder.conv_context_right") != 4 ||
         metadata.require_string("stt.parakeet.encoder.conv_norm_type") != "batch_norm" ||
-        metadata.require_string("stt.parakeet.encoder.length_masking") != "kestrel")
-        throw std::runtime_error("Unsupported Parakeet Ultra encoder or predictor");
-    if (config.max_symbols_per_step != 10 ||
-        metadata.require_int_array("stt.parakeet.tdt.durations") != std::vector<int64_t>{0, 1, 2, 3, 4} ||
-        metadata.require_string("stt.parakeet.tdt.symbol_budget") != "global" ||
         metadata.require_int("stt.parakeet.joint.hidden") != 640 ||
-        metadata.require_int("stt.parakeet.joint.num_extra_outputs") != 5 ||
+        metadata.require_int("stt.parakeet.joint.num_extra_outputs") != (unified ? 0 : 5) ||
         metadata.require_string("stt.parakeet.joint.activation") != "relu")
-        throw std::runtime_error("Unsupported Parakeet Ultra TDT head");
+        throw std::runtime_error("Unsupported Parakeet encoder, predictor or joint");
     const auto & frontend = config.frontend;
     if (frontend.feature_size != 128 || frontend.n_fft != 512 || frontend.win_length != 400 ||
         frontend.hop_length != 160 || frontend.preemphasis != 0.97f ||
         metadata.require_string("stt.frontend.type") != "mel" ||
         metadata.require_string("stt.frontend.window") != "hann" ||
         metadata.require_string("stt.frontend.normalize") != "per_feature" ||
-        metadata.require_f32("stt.frontend.dither") != 0.f ||
+        metadata.require_f32("stt.frontend.dither") != (unified ? 1e-5f : 0.f) ||
         metadata.require_f32("stt.frontend.f_min") != 0.f ||
         metadata.require_f32("stt.frontend.f_max") != 8000.f)
-        throw std::runtime_error("Unsupported Parakeet Ultra frontend");
+        throw std::runtime_error("Unsupported Parakeet frontend");
+    if (unified) {
+        if (metadata.has("stt.parakeet.encoder.length_masking") ||
+            metadata.require_int_array("stt.parakeet.encoder.att_chunk_left_choices") != std::vector<int64_t>{70} ||
+            metadata.require_int_array("stt.parakeet.encoder.att_chunk_chunk_choices") != std::vector<int64_t>{1, 2, 7, 13} ||
+            metadata.require_int_array("stt.parakeet.encoder.att_chunk_right_choices") != std::vector<int64_t>{0, 1, 2, 3, 4, 7, 13} ||
+            metadata.require_bool("stt.capability.translate") || metadata.require_bool("stt.capability.speaker_diarization") ||
+            !metadata.require_bool("stt.capability.streaming") || !metadata.require_bool("stt.capability.lang_detect"))
+            throw std::runtime_error("Unsupported Nemotron Unified attention or capabilities");
+        return;
+    }
+    if (metadata.tensor_count() != 703 || metadata.require_string("stt.parakeet.encoder.length_masking") != "kestrel" ||
+        config.max_symbols_per_step != 10 ||
+        metadata.require_int_array("stt.parakeet.tdt.durations") != std::vector<int64_t>{0, 1, 2, 3, 4} ||
+        metadata.require_string("stt.parakeet.tdt.symbol_budget") != "global")
+        throw std::runtime_error("Unsupported Parakeet Ultra TDT head");
     if (metadata.require_int("stt.parakeet.vad.hidden") != 128 ||
         metadata.require_int("stt.parakeet.vad.context_kernel") != 5 ||
         metadata.require_string("stt.parakeet.vad.activation") != "silu" ||
@@ -150,14 +284,23 @@ void validate_ultra(const assets::GgufMetadata & metadata, const ParakeetConfig 
 
 std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::filesystem::path & path, std::string_view family) {
     const assets::GgufMetadata metadata(path);
-    if (metadata.require_string("stt.parakeet.head_kind") != "tdt") {
-        throw std::runtime_error("transcribe.cpp Parakeet GGUF is not a TDT model: " + path.string());
-    }
+    const auto variant = metadata.find_string("stt.variant");
+    const bool unified = variant == unified_variant;
+    if (metadata.require_string("stt.parakeet.head_kind") != (unified ? "rnnt" : "tdt"))
+        throw std::runtime_error("Unsupported Parakeet variant/head combination: " + path.string());
     auto assets = std::make_shared<ParakeetTDTAssets>();
     assets->impl = &implementation_for_family(family);
     auto & config = assets->config;
-    const bool ultra = metadata.find_string("stt.variant") == "tdt-0.6b-ultra";
-    if (ultra) {
+    const bool ultra = variant == "tdt-0.6b-ultra";
+    if (unified) {
+        if (family != "parakeet_tdt" || metadata.has("stt.parakeet.vad.hidden") ||
+            metadata.has("stt.parakeet.tdt.durations") || metadata.has("stt.parakeet.tdt.max_symbols") ||
+            metadata.has("stt.parakeet.tdt.symbol_budget"))
+            throw std::runtime_error("Nemotron Unified requires parakeet_tdt with a pure RNN-T head");
+        load_unified_prompts(metadata, config);
+        assets->source = open_unified_source(path, metadata);
+        config.unified = true;
+    } else if (ultra) {
         if (family != "parakeet_tdt") throw std::runtime_error("Parakeet Ultra requires parakeet_tdt");
         assets->source = open_ultra_source(path, metadata);
     } else {
@@ -170,10 +313,12 @@ std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::f
     config.blank_token_id = metadata.require_int("tokenizer.ggml.blank_token_id");
     config.decoder_hidden_size = metadata.require_int("stt.parakeet.predictor.hidden");
     config.decoder_layers = metadata.require_int("stt.parakeet.predictor.n_layers");
-    config.max_symbols_per_step = metadata.require_int("stt.parakeet.tdt.max_symbols");
     config.durations.clear();
-    for (const int64_t duration : metadata.require_int_array("stt.parakeet.tdt.durations")) {
-        config.durations.push_back(static_cast<int32_t>(duration));
+    if (!unified) {
+        config.max_symbols_per_step = metadata.require_int("stt.parakeet.tdt.max_symbols");
+        for (const int64_t duration : metadata.require_int_array("stt.parakeet.tdt.durations")) {
+            config.durations.push_back(static_cast<int32_t>(duration));
+        }
     }
 
     config.encoder.hidden_size = metadata.require_int("stt.parakeet.encoder.d_model");
@@ -197,11 +342,24 @@ std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::f
         throw std::runtime_error("transcribe.cpp Parakeet GGUF vocabulary does not match predictor.vocab");
     }
     const auto pad = std::find(tokens.begin(), tokens.end(), "<pad>");
-    if (pad == tokens.end()) throw std::runtime_error("transcribe.cpp Parakeet GGUF vocabulary has no <pad> token");
-    config.pad_token_id = static_cast<int64_t>(pad - tokens.begin());
+    if (unified) {
+        const auto scores = metadata.require_f32_array("tokenizer.ggml.scores");
+        const auto types = metadata.require_int_array("tokenizer.ggml.token_type");
+        if (metadata.require_string("tokenizer.ggml.model") != "bpe" ||
+            metadata.require_int("tokenizer.ggml.unknown_token_id") != 0 || config.blank_token_id != 4095 ||
+            tokens.size() != 4096 || scores.size() != tokens.size() || types.size() != tokens.size() ||
+            tokens[0] != "<unk>" || tokens[1] != "en" || types[0] != 2 || types[1] != 1 ||
+            !std::all_of(scores.begin(), scores.end(), [](float value) { return std::isfinite(value); }) ||
+            !std::all_of(types.begin(), types.end(), [](int64_t type) { return type >= 1 && type <= 6; }))
+            throw std::runtime_error("Invalid Nemotron Unified tokenizer");
+    } else if (pad == tokens.end()) {
+        throw std::runtime_error("transcribe.cpp Parakeet GGUF vocabulary has no <pad> token");
+    }
+    config.pad_token_id = pad == tokens.end() ? -1 : static_cast<int64_t>(pad - tokens.begin());
 
     assets->special_token_ids.assign(static_cast<size_t>(config.vocab_size), 0);
-    for (const int64_t id : {metadata.require_int("tokenizer.ggml.unknown_token_id"), config.pad_token_id, config.blank_token_id}) {
+    if (config.pad_token_id >= 0) assets->special_token_ids[static_cast<size_t>(config.pad_token_id)] = 1;
+    for (const int64_t id : {metadata.require_int("tokenizer.ggml.unknown_token_id"), config.blank_token_id}) {
         if (id < 0 || id >= config.vocab_size) throw std::runtime_error("transcribe.cpp Parakeet GGUF special token id out of range");
         assets->special_token_ids[static_cast<size_t>(id)] = 1;
     }
@@ -212,13 +370,14 @@ std::shared_ptr<const ParakeetTDTAssets> load_transcribe_cpp_assets(const std::f
     config.encoder.subsampling_kernel = conv_in.shape[3];
     config.encoder.subsampling_stride = 2;
     validate_config(config);
-    if (ultra) {
-        validate_ultra(metadata, config);
-        config.variant = "tdt-0.6b-ultra";
+    if (ultra || unified) {
+        validate_native_config(metadata, config);
+        config.variant = *variant;
         config.encoder.subsampling_scale_mode = ParakeetSubsamplingScaleMode::FromConfig;
-        config.encoder.scale_input = false;
-        config.ultra = true;
+        config.encoder.scale_input = unified;
+        config.ultra = ultra;
     }
+    if (family == "parakeet_tdt") enable_vocabulary(*assets);
     return assets;
 }
 
@@ -322,7 +481,8 @@ ParakeetConfig parse_config(const assets::ResourceBundle & resources) {
 
 std::shared_ptr<const ParakeetTDTAssets> load_parakeet_assets(
     const std::filesystem::path & model_path, std::string_view family) {
-    if (assets::transcribe_cpp::is_file(model_path, "tdt")) return load_transcribe_cpp_assets(model_path, family);
+    if (assets::transcribe_cpp::is_file(model_path, "tdt") || assets::transcribe_cpp::is_file(model_path, "rnnt"))
+        return load_transcribe_cpp_assets(model_path, family);
     auto resources = engine::model_spec::load_resource_bundle(
         model_path,
         engine::model_spec::default_spec_path(family));
@@ -335,7 +495,8 @@ std::shared_ptr<const ParakeetTDTAssets> load_parakeet_assets(
     assets->tokenizer = engine::tokenizers::load_huggingface_tokenizer_json(tokenizer_json);
     assets->special_token_ids =
         parse_special_token_ids(tokenizer_json, assets->config.vocab_size);
-    if (assets->impl->hotwords)
+    if (family == "parakeet_tdt") enable_vocabulary(*assets);
+    else if (assets->impl->hotwords)
         assets->hotwords.emplace(assets->tokenizer->id_to_token(), decoders::HotwordConfig{},
                                  static_cast<int32_t>(assets->config.blank_token_id));
     return assets;

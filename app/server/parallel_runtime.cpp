@@ -24,6 +24,7 @@
 #include "engine/framework/io/json.h"
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/model_spec/options.h"
+#include "engine/framework/runtime/options.h"
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/registry.h"
@@ -278,6 +279,11 @@ void ParallelServerState::refresh_model_option_flags(LoadedModel & model) {
         "language",
         effective_override,
         model.config.path);
+    if (model.config.family == "parakeet_tdt") {
+        const auto & opts = model.config.session_options;
+        const auto it = opts.find("parakeet_tdt.require_unified");
+        model.accepts_language = it != opts.end() && engine::runtime::parse_bool_option(it->second, it->first);
+    }
     if (model.task.task == engine::runtime::VoiceTaskKind::Tts ||
         model.task.task == engine::runtime::VoiceTaskKind::VoiceCloning ||
         model.task.task == engine::runtime::VoiceTaskKind::VoiceDesign) {

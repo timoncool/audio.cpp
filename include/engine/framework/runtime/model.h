@@ -35,6 +35,7 @@ struct CapabilitySet {
     bool supports_timestamps = false;
     // Checkpoint-specific raw activity head, independent of external endpointing.
     bool supports_native_vad = false;
+    bool supports_unified_prompt = false;
 };
 
 struct ModelMetadata {

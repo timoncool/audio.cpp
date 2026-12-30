@@ -286,11 +286,11 @@
           "200": {
             "description": "Live speech response. Only after duplex negotiation: no-store; require exactly one matching protocol and one nonempty token before consuming SSE. Keep the token private to this stream handle. session.started contains session_id and epoch only. reply.started, speech.text.delta (if requested), speech.audio.delta, audio.end (frames) and reply.done (reason interrupted, final or eof) carry reply_id and increasing SSE seq. input_frame counts consumed mono input samples, opening marks prompt output before input, sample_rate is the output rate, frame_index is the zero-based reply-local sample offset of an audio delta. Boundaries from controls are transport segments, delivered before the next PCM output or at EOF. Silent steps are not errors. Only tool-capable sessions may emit yield and tool_call (call_id, name, arguments); Haru has neither. Only stream EOF produces speech.audio.done (timing null if silent) and [DONE].",
             "headers": {
-              "X-Studio-Duplex-Protocol": { "schema": { "type": "string", "const": "studio.duplex.v1" } },
-              "X-Studio-Duplex-Token": { "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+              "X-Studio-Duplex-Protocol": { "description": "Negotiated protocol for the live duplex session.", "schema": { "type": "string", "const": "studio.duplex.v1" } },
+              "X-Studio-Duplex-Token": { "description": "Private, per-session control token. Do not log it.", "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
               "X-Studio-Duplex-Capabilities": { "schema": { "type": "string" }, "description": "Haru-4B: played_frames,interrupt_output,resume_output" },
-              "X-Studio-Duplex-Input-Rate": { "schema": { "type": "integer", "const": 24000 } },
-              "X-Studio-Duplex-Output-Rate": { "schema": { "type": "integer", "const": 24000 } },
+              "X-Studio-Duplex-Input-Rate": { "description": "Input PCM sample rate in Hz.", "schema": { "type": "integer", "const": 24000 } },
+              "X-Studio-Duplex-Output-Rate": { "description": "Output PCM sample rate in Hz.", "schema": { "type": "integer", "const": 24000 } },
               "Cache-Control": { "schema": { "type": "string" }, "description": "no-store for duplex" }
             },
             "content": {
@@ -621,7 +621,7 @@
       "post": {
         "operationId": "post_v1_audio_transcriptions",
         "summary": "Transcribe an uploaded or server-local recording",
-        "description": "JSON transcription request using a server-local WAV audio path.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"model\": \"qwen3-asr\",\n    \"audio\": \"/path/to/input.wav\"\n  }'\n```\n\nAlso accepts a `multipart/form-data` upload, matching the OpenAI Whisper API convention used by real clients (e.g. Open WebUI). The request is routed to the multipart path based on the `Content-Type` header; the JSON path above still works unchanged.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -F model=qwen3-asr \\\n  -F language=en \\\n  -F file=@/path/to/input.wav\n```\n\n`file` and `model` are required; `language` is optional. Uploaded WAV bytes are decoded in memory and are not written to a temporary file. In builds configured with `-DAUDIOCPP_BUILD_SERVER_FRONTENDS=ON -DAUDIOCPP_SERVER_FRONTENDS_DIR=external/audio.cpp-server-frontends -DAUDIOCPP_SERVER_FRONTEND_MODULES=audio_decode`, the frontend also accepts MP3 and FLAC input for this route, decodes it to a temporary WAV, and forwards that normalized request to the same core transcription handler.\n\nFor streaming-capable ASR models configured with `mode: \"streaming\"`, pass `stream=true` to receive OpenAI-style transcription SSE:\n\n```bash\n# Nemotron requires mono 16 kHz audio; prepare it before uploading.\nffmpeg -i /path/to/input.wav -ar 16000 -ac 1 input-16k.wav\ncurl -N http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -F model=nemotron-stream \\\n  -F language=en-US \\\n  -F stream=true \\\n  -F file=@input-16k.wav\n```\n\nThe stream emits `transcript.text.delta` events, one final `transcript.text.done` event containing the full transcript, then `data: [DONE]`.\n\nModels with revisable hypotheses, currently Phonon-2, may additionally emit\n`{\"type\":\"transcript.text.partial\",\"text\":\"...\"}`. This is a whole provisional\ntranscript to replace in the display, never append to the committed deltas.\nFor these models, deltas contain finalized segments only. Other models retain\ntheir existing event behavior. See [Phonon-2](../../docs/models/phonon2_asr.md).\n\n`stream=true` streams the *output* of an already-uploaded file: the whole\nrecording is sent first, and the deltas describe decoding it. It can shorten\ntime to the first transcript on long audio, but nothing appears during the\nupload. To send audio incrementally, use [live transcription](#post-v1audiotranscriptionslive).",
+        "description": "JSON transcription request using a server-local WAV audio path.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"model\": \"qwen3-asr\",\n    \"audio\": \"/path/to/input.wav\"\n  }'\n```\n\nAlso accepts a `multipart/form-data` upload, matching the OpenAI Whisper API convention used by real clients (e.g. Open WebUI). The request is routed to the multipart path based on the `Content-Type` header; the JSON path above still works unchanged.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -F model=qwen3-asr \\\n  -F language=en \\\n  -F file=@/path/to/input.wav\n```\n\n`file` and `model` are required; `language` is optional. Uploaded WAV bytes are decoded in memory and are not written to a temporary file. In builds configured with `-DAUDIOCPP_BUILD_SERVER_FRONTENDS=ON -DAUDIOCPP_SERVER_FRONTENDS_DIR=external/audio.cpp-server-frontends -DAUDIOCPP_SERVER_FRONTEND_MODULES=audio_decode`, the frontend also accepts MP3 and FLAC input for this route, decodes it to a temporary WAV, and forwards that normalized request to the same core transcription handler.\n\nFor streaming-capable ASR models configured with `mode: \"streaming\"`, pass `stream=true` to receive OpenAI-style transcription SSE:\n\n```bash\n# Nemotron requires mono 16 kHz audio; prepare it before uploading.\nffmpeg -i /path/to/input.wav -ar 16000 -ac 1 input-16k.wav\ncurl -N http://127.0.0.1:8080/v1/audio/transcriptions \\\n  -F model=nemotron-stream \\\n  -F language=en-US \\\n  -F stream=true \\\n  -F file=@input-16k.wav\n```\n\nThe stream emits `transcript.text.delta` events, one final `transcript.text.done` event containing the full transcript, then `data: [DONE]`.\n\nModels with revisable hypotheses, currently Phonon-2, may additionally emit\n`{\"type\":\"transcript.text.partial\",\"text\":\"...\"}`. This is a whole provisional\ntranscript to replace in the display, never append to the committed deltas.\nFor these models, deltas contain finalized segments only. Other models retain\ntheir existing event behavior. See [Phonon-2](../../docs/models/phonon2_asr.md).\n\n`stream=true` streams the *output* of an already-uploaded file: the whole\nrecording is sent first, and the deltas describe decoding it. It can shorten\ntime to the first transcript on long audio, but nothing appears during the\nupload. To send audio incrementally, use [live transcription](#post-v1audiotranscriptionslive).\n\nPass model request parameters as `options` (JSON object, multipart field containing a JSON object,\nor URL-encoded JSON on `/live`). Use `prompt` or `text` for recognition context, not both.\nFor example, with a registered Cohere Nano model:\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=nano -F file=@input.wav \\\n  -F language=en -F 'options={\"hotwords\":[\"New York\",\"Kyiv\"],\"hotwords_score\":3,\"return_timestamps\":true}'\n```\n\n| Profile / family | Input and mode | Language, dictionary and time |\n| --- | --- | --- |\n| Cohere Transcribe 2.0 / Nano (`cohere_asr2`, not `cohere_asr`) | WAV offline or streaming, live PCM; forced alignment offline only | `language` code or auto; `transcript_mode` verbatim/clean; ASR `hotwords` comma-separated or JSON string list (up to 512), `hotwords_score` 0–10. Optional `return_timestamps`; streaming partial interval `streaming_partial_interval_sec` 0 or 0.02–5. |\n| GigaAM v4 / Multilingual (`gigaam_asr`) | Offline; streaming only on checkpoints with streaming contexts | Only Multilingual-v2 uses language embeddings (e.g. `ru-en`); v4 does not force a language. No hotwords. `return_timestamps` uses token emission frames. `endpoint_silence_ms` is streaming-only; `future_context_ms` is a session setting, not a request option. |\n| Nemotron (`nemotron_asr`) | Offline or streaming; live mono 16 kHz PCM | Language prompt dictionary, not hotword biasing. `lookahead_tokens` must be in checkpoint metadata (published values 0, 3, 6, 13); `return_timestamps` is advisory. |\n| Parakeet-TDT 0.6B v3 (`parakeet_tdt`) | Offline or buffered streaming | Automatic language detection, no forced language. Pass a JSON array of `hotwords` to rerank non-blank pieces without changing duration logits. Word timestamps are always returned by the decoder. |\n| Parakeet Ultra (`parakeet_tdt`, `parakeet_tdt.require_ultra=true`) | Offline or buffered streaming, not a causal encoder | Verified TDT Ultra GGUF only. Native activity head and words, no forced language. Window sizes in multiples of 80 ms. `audio_chunk_mode=vad` uses this head instead of an external model. |\n| Phonon-2 (`phonon2_asr`) | Offline or phrase-based streaming | English, no language selection. Up to 25 hotwords, `hotwords_score` 0–100. Word timestamps are always returned by the decoder. |\n| Smart Turn v3.2 (`smart_turn`) | Offline mono 16 kHz via `/v1/tasks/run`, not transcription | `threshold` 0–1; `smart_turn.v1` returns probability and complete, no language or words. |\n| Nemotron Labs Unified (`parakeet_tdt.require_unified=true`) | Offline or buffered streaming | Source language prompt or auto. Six trained streaming windows with 5.6 s left context and (chunk/right) ms 1040/1040, 560/560, 160/400, 80/240, 80/160, 80/80. No translation or inferred language claim. |\n| SAVA (`sava`) | Separate `turn` session via `/v1/audio/vad` | Streaming speech and turn scores. Not an ASR model. |\n\nPlain transcription keeps its text and timing format. For words use `/details` (or `/live/details`);\ndivide sample offsets by the returned input sample rate. Dictionary and language options are per request.",
         "responses": {
           "200": {
             "description": "Successful response.",
@@ -680,7 +680,7 @@
       "post": {
         "operationId": "post_v1_audio_transcriptions_details",
         "summary": "Transcribe an uploaded or server-local recording with details",
-        "description": "Same request as `POST /v1/audio/transcriptions` — JSON with a server-local path, or a `multipart/form-data` upload — with a richer response. Use it when the model produces timestamps or speaker labels and the caller wants them.\n\n`/v1/audio/transcriptions` returns `text` and `timing` and nothing else, so a model that aligned every word or separated speakers has that work discarded on the way out. This route returns those fields instead. The response schema of the plain route is unchanged; existing clients see exactly what they see today.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions/details \\\n  -F model=parakeet-tdt \\\n  -F file=@/path/to/input.wav\n```\n\n```json\n{\n  \"text\": \"the task has completed successfully\",\n  \"language\": \"en\",\n  \"words\": [\n    {\"word\": \"the\", \"start_sample\": 3200, \"end_sample\": 6400, \"confidence\": 0.98}\n  ],\n  \"sample_rate\": 16000,\n  \"timing\": { \"wall_ms\": 412.7, \"audio_duration_ms\": 2400.0, \"rtf\": 0.17 }\n}\n```\n\n`text` and `timing` are always present and match the plain route. The rest appear only when the model produced them:\n\n| Field | Present when | Contents |\n|---|---|---|\n| `language` | the model reports a detected or configured language | Language code. |\n| `segments` | the model produces speech segments | `start_sample`, `end_sample`, `confidence`, and `text` where the segment carries it. |\n| `speaker_turns` | the model diarizes | `start_sample`, `end_sample`, `speaker_id`, `confidence`, and `text` where present. |\n| `words` | the model aligns words | `word`, `start_sample`, `end_sample`, `confidence`. |\n| `sample_rate` | any of the three arrays above is present | Rate the sample offsets are counted in. Divide an offset by it for seconds. |\n\nSpans are sample offsets rather than seconds because that is what the models report; `sample_rate` is what converts them, which is why it only appears alongside them.\n\nModel request options go in a JSON body's `options` object or a multipart `options` form field (a JSON object, e.g. `-F 'options={\"return_timestamps\":true}'`), in both streaming and non-streaming modes.\n\n### Streaming details\n\nWith `stream=true` (a form field, or `\"stream\": true` in a JSON body) this route streams the same events as\n`/v1/audio/transcriptions` with `stream=true` and adds what the model reports while it decodes; for an ASR model the\nfinal event carries the fields of the response above. [`/v1/audio/transcriptions/live/details`](#post-v1audiotranscriptionslivedetails)\ndoes the same for live PCM.\n\n| Event | Sent when | Contents |\n|---|---|---|\n| `transcript.text.delta` / `transcript.text.partial` | as on the plain stream | unchanged |\n| `transcript.words.delta` | the model settles words while it decodes | `index` (where these words start in the final `words`), `words`: `word`, `start`, `end` (seconds), `start_sample`, `end_sample`, `confidence`; plus `sample_rate` |\n| `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped` | the model reports voice activity (endpointing) | `audio_start_ms` / `audio_end_ms`, `sample`, `sample_rate` |\n| `transcript.text.segment` | the model closes a segment (endpointing) | `id` (`seg_<n>`, the index in the final `segments`), `start`, `end`, `start_sample`, `end_sample`, `confidence`, `text` where the segment carries it (Kroko's do not), `sample_rate` |\n| `transcript.text.done` | at the end (ASR models) | `text`, then `language`, `segments`, `speaker_turns`, `words` and `sample_rate` exactly as in the response above (only what the model produced), and `timing` (`ttft_ms`) |\n\nA diarization model (`task: \"diar\"`) streams on both details routes exactly as on the plain ones: `diarization.delta`\nevents and a final `diarization.done` with the complete `speaker_turns`, `sample_rate` and `timing`\n([format](#post-v1audiotranscriptionslive)), not `transcript.text.done`.\n\nThe event names are OpenAI's (Transcriptions: `transcript.text.segment`; Realtime: `input_audio_buffer.speech_*`);\n`transcript.words.delta` has no OpenAI counterpart. `confidence` is the model's value as in the response above (0 when\nthe model gives none).\n\nWords lag the text: each word is sent once the model has settled it. Appended words (a model that commits words in\npieces) and the words of a model that marks its word lists final (GigaAM keeps back the word it is still decoding) are\nsent as they come. A model that republishes its whole word list may still change the last word (Kroko extends its end\nand its text), so that word waits until a later word follows it, the phrase ends, or the stream ends. A phrase ends\nwith a closed segment or the end of speech: the words that start before it are sent ahead of that\n`transcript.text.segment` or `speech_stopped` event. If a model later changes a word that was already sent (Kroko\nmoves the end of a phrase's last word to the start of the next word, and may add punctuation), the word is sent again\nfrom its `index` once a later word settles it: a client keeps its words before `index` and replaces the rest with\n`words`. `words` is empty only when the model's list became shorter than what was sent. Applied in order, the deltas\ngive the final `words`.\n\nRequest options decide what the model produces, as on the non-streaming route: a model whose word timestamps are\noptional (`return_timestamps`, e.g. GigaAM) sends words only when the request turns them on, and a model that does not\nsupport them while streaming refuses the option. Request options:\n\n- `chunking_strategy`: OpenAI's `{\"type\":\"server_vad\",\"silence_duration_ms\":N}` (form field or JSON body field) ends a\n  segment after N ms of silence; it becomes the model's `endpoint_silence_ms`. `threshold` 0.5 and `prefix_padding_ms`\n  are accepted (the whole stream is transcribed, there is no buffer to pad); `\"auto\"`, other types and settings are\n  refused with 400, as are values that do not read (`silence_duration_ms` and `prefix_padding_ms` are non-negative\n  integers). Without `stream=true` the field is ignored, as before. A model without an `endpoint_silence_ms` option refuses it with an\n  `error` event if it checks its options, and otherwise ignores it: Kroko ends phrases with `enable_endpoint` and its\n  own `rule1/2/3_*` options (e.g. `rule2_min_trailing_silence_sec`) instead.\n- `options`: model request options as a JSON object (form field; in a JSON body the existing `options` object), e.g.\n  `-F 'options={\"return_timestamps\":\"true\"}'`. A form field that is not a JSON object is refused with 400. Applies on both\n  streaming and non-streaming `/v1/audio/transcriptions/details` requests.\n\n```bash\ncurl -N http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=gigaam-v4-stream -F stream=true \\\n  -F 'chunking_strategy={\"type\":\"server_vad\",\"silence_duration_ms\":500}' \\\n  -F 'options={\"return_timestamps\":\"true\"}' -F file=@meeting.wav\n```\n\n```text\ndata: {\"type\":\"input_audio_buffer.speech_started\",\"audio_start_ms\":994,\"sample\":15904,\"sample_rate\":16000}\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"So.\"}\ndata: {\"type\":\"transcript.words.delta\",\"index\":0,\"words\":[{\"word\":\"So.\",\"start\":1.16,\"end\":2.28,\"start_sample\":18560,\"end_sample\":36480,\"confidence\":0}],\"sample_rate\":16000}\ndata: {\"type\":\"transcript.text.segment\",\"id\":\"seg_0\",\"start\":0,\"end\":2.304,\"start_sample\":0,\"end_sample\":36864,\"confidence\":0,\"text\":\"So.\",\"sample_rate\":16000}\n...\ndata: {\"type\":\"transcript.text.done\",\"text\":\"So. Okay. ...\",\"segments\":[{\"start_sample\":0,\"end_sample\":36864,\"confidence\":0,\"text\":\"So.\"},...],\"words\":[...],\"sample_rate\":16000,\"timing\":{\"ttft_ms\":...}}\ndata: [DONE]\n```\n\nWhich models send what: `transcript.words.delta` comes from `gigaam_asr` (with `return_timestamps`; final word lists),\n`kroko_asr` (whole lists with an open last word), `sense_asr` and Parakeet TDT's Phonon streaming (appended words),\nParakeet TDT's buffered streaming (whole lists without its provisional last word) and `crisperwhisper` with\n`return_timestamps` (whole lists, per window). `gigaam_asr` with `chunking_strategy` (or `endpoint_silence_ms`) and a\nstreaming VAD in its session options also sends `speech_started` and `transcript.text.segment`, and `kroko_asr` with\n`enable_endpoint` sends `transcript.text.segment`. `nemotron_asr` returns its timestamps (one per token piece) only\nwith the final result, so they appear in `transcript.text.done`.",
+        "description": "Same request as `POST /v1/audio/transcriptions` — JSON with a server-local path, or a `multipart/form-data` upload — with a richer response. Use it when the model produces timestamps or speaker labels and the caller wants them.\n\n`/v1/audio/transcriptions` returns `text` and `timing` and nothing else, so a model that aligned every word or separated speakers has that work discarded on the way out. This route returns those fields instead. The response schema of the plain route is unchanged; existing clients see exactly what they see today.\n\n```bash\ncurl http://127.0.0.1:8080/v1/audio/transcriptions/details \\\n  -F model=parakeet-tdt \\\n  -F file=@/path/to/input.wav\n```\n\n```json\n{\n  \"text\": \"the task has completed successfully\",\n  \"language\": \"en\",\n  \"words\": [\n    {\"word\": \"the\", \"start_sample\": 3200, \"end_sample\": 6400, \"confidence\": 0.98}\n  ],\n  \"sample_rate\": 16000,\n  \"timing\": { \"wall_ms\": 412.7, \"audio_duration_ms\": 2400.0, \"rtf\": 0.17 }\n}\n```\n\n`text` and `timing` are always present and match the plain route. The rest appear only when the model produced them:\n\n| Field | Present when | Contents |\n|---|---|---|\n| `language` | the model reports a detected or configured language | Language code. |\n| `segments` | the model produces speech segments | `start_sample`, `end_sample`, `confidence`, and `text` where the segment carries it. |\n| `speaker_turns` | the model diarizes | `start_sample`, `end_sample`, `speaker_id`, `confidence`, and `text` where present. |\n| `words` | the model aligns words | `word`, `start_sample`, `end_sample`, `confidence`. |\n| `sample_rate` | any of the three arrays above is present | Rate the sample offsets are counted in. Divide an offset by it for seconds. |\n\nSpans are sample offsets rather than seconds because that is what the models report; `sample_rate` is what converts them, which is why it only appears alongside them.\n\nModel request options go in a JSON body's `options` object or a multipart `options` form field (a JSON object, e.g. `-F 'options={\"return_timestamps\":true}'`), in both streaming and non-streaming modes.\n\n### Streaming details\n\nWith `stream=true` (a form field, or `\"stream\": true` in a JSON body) this route streams the same events as\n`/v1/audio/transcriptions` with `stream=true` and adds what the model reports while it decodes; for an ASR model the\nfinal event carries the fields of the response above. [`/v1/audio/transcriptions/live/details`](#post-v1audiotranscriptionslivedetails)\ndoes the same for live PCM.\n\n| Event | Sent when | Contents |\n|---|---|---|\n| `transcript.text.delta` / `transcript.text.partial` | as on the plain stream | unchanged |\n| `transcript.words.delta` | the model settles words while it decodes | `index` (where these words start in the final `words`), `words`: `word`, `start`, `end` (seconds), `start_sample`, `end_sample`, `confidence`; plus `sample_rate` |\n| `transcript.vad.delta` | a native activity head has processed a new range, even in silence | `native_vad` for that range only, in the same format as the final track |\n| `input_audio_buffer.speech_started` / `input_audio_buffer.speech_stopped` | the model reports voice activity (endpointing) | `audio_start_ms` / `audio_end_ms`, `sample`, `sample_rate` |\n| `transcript.text.segment` | the model closes a segment (endpointing) | `id` (`seg_<n>`, the index in the final `segments`), `start`, `end`, `start_sample`, `end_sample`, `confidence`, `text` where the segment carries it (Kroko's do not), `sample_rate` |\n| `transcript.text.done` | at the end (ASR models) | `text`, then `language`, `segments`, `speaker_turns`, `words` and `sample_rate` exactly as in the response above (only what the model produced), and `timing` (`ttft_ms`) |\n\nA diarization model (`task: \"diar\"`) streams on both details routes exactly as on the plain ones: `diarization.delta`\nevents and a final `diarization.done` with the complete `speaker_turns`, `sample_rate` and `timing`\n([format](#post-v1audiotranscriptionslive)), not `transcript.text.done`.\n\nThe event names are OpenAI's (Transcriptions: `transcript.text.segment`; Realtime: `input_audio_buffer.speech_*`);\nParakeet Ultra adds `native_vad` to the file details and final `transcript.text.done`.\nThe raw speech probabilities are not endpoint decisions. In its own 16 kHz clock,\n`start_sample` is the absolute start (zero for the final track), `valid_samples`\nis the length, and `hop_samples` is 1280. Value i of `probabilities` starts at\n`start_sample + i * hop_samples`. The last incomplete 160-sample mel hop has no\nfeature: there are ceil(floor(valid_samples / 160) / 8) values. Overlap and bucket\npadding are excluded. Replace provisional ranges with the complete final track.\nNo `native_vad` field is synthesized for v3 or other models without that head.\n\n`transcript.words.delta` has no OpenAI counterpart. `confidence` is the model's value as in the response above (0 when\nthe model gives none).\n\nWords lag the text: each word is sent once the model has settled it. Appended words (a model that commits words in\npieces) and the words of a model that marks its word lists final (GigaAM keeps back the word it is still decoding) are\nsent as they come. A model that republishes its whole word list may still change the last word (Kroko extends its end\nand its text), so that word waits until a later word follows it, the phrase ends, or the stream ends. A phrase ends\nwith a closed segment or the end of speech: the words that start before it are sent ahead of that\n`transcript.text.segment` or `speech_stopped` event. If a model later changes a word that was already sent (Kroko\nmoves the end of a phrase's last word to the start of the next word, and may add punctuation), the word is sent again\nfrom its `index` once a later word settles it: a client keeps its words before `index` and replaces the rest with\n`words`. `words` is empty only when the model's list became shorter than what was sent. Applied in order, the deltas\ngive the final `words`.\n\nRequest options decide what the model produces, as on the non-streaming route: a model whose word timestamps are\noptional (`return_timestamps`, e.g. GigaAM) sends words only when the request turns them on, and a model that does not\nsupport them while streaming refuses the option. Request options:\n\n- `chunking_strategy`: OpenAI's `{\"type\":\"server_vad\",\"silence_duration_ms\":N}` (form field or JSON body field) ends a\n  segment after N ms of silence; it becomes the model's `endpoint_silence_ms`. `threshold` 0.5 and `prefix_padding_ms`\n  are accepted (the whole stream is transcribed, there is no buffer to pad); `\"auto\"`, other types and settings are\n  refused with 400, as are values that do not read (`silence_duration_ms` and `prefix_padding_ms` are non-negative\n  integers). Without `stream=true` the field is ignored, as before. A model without an `endpoint_silence_ms` option refuses it with an\n  `error` event if it checks its options, and otherwise ignores it: Kroko ends phrases with `enable_endpoint` and its\n  own `rule1/2/3_*` options (e.g. `rule2_min_trailing_silence_sec`) instead.\n- `options`: model request options as a JSON object (form field; in a JSON body the existing `options` object), e.g.\n  `-F 'options={\"return_timestamps\":\"true\"}'`. A form field that is not a JSON object is refused with 400. Applies on both\n  streaming and non-streaming `/v1/audio/transcriptions/details` requests.\n\n```bash\ncurl -N http://127.0.0.1:8080/v1/audio/transcriptions/details -F model=gigaam-v4-stream -F stream=true \\\n  -F 'chunking_strategy={\"type\":\"server_vad\",\"silence_duration_ms\":500}' \\\n  -F 'options={\"return_timestamps\":\"true\"}' -F file=@meeting.wav\n```\n\n```text\ndata: {\"type\":\"input_audio_buffer.speech_started\",\"audio_start_ms\":994,\"sample\":15904,\"sample_rate\":16000}\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"So.\"}\ndata: {\"type\":\"transcript.words.delta\",\"index\":0,\"words\":[{\"word\":\"So.\",\"start\":1.16,\"end\":2.28,\"start_sample\":18560,\"end_sample\":36480,\"confidence\":0}],\"sample_rate\":16000}\ndata: {\"type\":\"transcript.text.segment\",\"id\":\"seg_0\",\"start\":0,\"end\":2.304,\"start_sample\":0,\"end_sample\":36864,\"confidence\":0,\"text\":\"So.\",\"sample_rate\":16000}\n...\ndata: {\"type\":\"transcript.text.done\",\"text\":\"So. Okay. ...\",\"segments\":[{\"start_sample\":0,\"end_sample\":36864,\"confidence\":0,\"text\":\"So.\"},...],\"words\":[...],\"sample_rate\":16000,\"timing\":{\"ttft_ms\":...}}\ndata: [DONE]\n```\n\nWhich models send what: `transcript.words.delta` comes from `gigaam_asr` (with `return_timestamps`; final word lists),\n`kroko_asr` (whole lists with an open last word), `sense_asr` and Parakeet TDT's Phonon streaming (appended words),\nParakeet TDT's buffered streaming (whole lists without its provisional last word) and `crisperwhisper` with\n`return_timestamps` (whole lists, per window). `gigaam_asr` with `chunking_strategy` (or `endpoint_silence_ms`) and a\nstreaming VAD in its session options also sends `speech_started` and `transcript.text.segment`, and `kroko_asr` with\n`enable_endpoint` sends `transcript.text.segment`. For `nemotron_asr`, send contiguous mono PCM at the model\nsample rate. Text deltas can include an unfinished word. Word updates hold it back until the next word or\nend of input; close the request body to flush the last phrase without adding silence. The final\n`transcript.text.done` contains the complete transcript, not another delta. Masked speaker mode emits turns\ninstead of word timings.\n\nParakeet TDT v3's offline `audio_chunk_mode=vad` uses a separate model (Silero by default). It does not\nexpose native Parakeet Ultra VAD scores or their timestamps.",
         "responses": {
           "200": {
             "description": "Successful response.",
@@ -822,6 +822,248 @@
             "$ref": "#/components/schemas/StreamError"
           }
         ]
+      }
+    },
+    "/v1/audio/vad": {
+      "post": {
+        "operationId": "post_v1_audio_vad",
+        "summary": "Score speech activity and conversational turns",
+        "description": "Send multipart `model` (configured `silero_vad`, task `vad`) and `file`\n(nonempty mono 16000 Hz WAV). A whole file is flushed automatically.\nThe result contains raw speech probabilities before thresholding, including\nsilence. For example, a 519-sample file can return:\n\n```json\n{\"sample_rate\":16000,\"hop_samples\":512,\"start_sample\":0,\"valid_samples\":519,\"probabilities\":[0.012,0.67]}\n```\n\nFrame i starts at `start_sample + i * hop_samples` relative to the first\nreal sample. `valid_samples` counts real samples represented **in this reply**,\nexcluding final zero padding. The last frame ends at\n`start_sample + valid_samples` (exclusive). No frame is emitted for an\nincomplete window until more samples arrive or the stream is flushed.\n\nFor live input send ordered requests with the same model and a unique\nnonempty `stream_id`. Each file is an independently encoded WAV chunk.\n\n- Start or replace a stream with `reset=true`, optionally with the first file.\n- Continue with `file`. Concatenate the probabilities, even across empty replies.\n- End with `flush=true`, optionally with the last file. Only a nonempty tail\n  is padded. The stream is released.\n- Send `cancel=true` without audio to discard history and pending samples\n  without emitting a tail. Returns `{\"cancelled\":true}`.\n\nUp to 16 streams per model are held in this server process. Unloading the\nmodel discards streams. Unknown continuations are rejected; after an error\nor disconnect start a new recording with `reset=true`.\n\n### SAVA\n\nSAVA scores mono 16 kHz audio every 640 samples (40 ms). Register a\n`sava` model with task `turn`, mode `streaming` and the original\n`sava-F16.gguf` or `sava-Q8_0.gguf`. This model detects activity and\nthe end of a conversational turn. It does not transcribe or label speakers.\n\nUse `POST /v1/audio/vad` with the same multipart fields and stream lifecycle\nas Silero. For example:\n\n```sh\ncurl http://127.0.0.1:8080/v1/audio/vad -F model=sava -F stream_id=mic1 -F reset=true -F file=@start.wav\ncurl http://127.0.0.1:8080/v1/audio/vad -F model=sava -F stream_id=mic1 -F flush=true -F file=@end.wav\n```\n\nThe `sava.v1` reply has two independent arrays. `turn[i]` refers to frame\n`first_frame + i`. `speech[j]` refers to frame `speech_first_frame + j`.\nSpeech trails the turn head by `speech_lookahead_frames` (three frames).\nMatch by these absolute frame indices; do **not** shift the speech track again.\n`input_samples` counts the real samples received so far. A flush emits one\nlast turn for a nonempty tail and drains outstanding speech scores. Do not\nappend synthetic silence or count padding as audio.",
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "sample_rate": {
+                          "const": 16000
+                        },
+                        "hop_samples": {
+                          "const": 512
+                        },
+                        "start_sample": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "valid_samples": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "probabilities": {
+                          "type": "array",
+                          "items": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        }
+                      },
+                      "required": [
+                        "sample_rate",
+                        "hop_samples",
+                        "start_sample",
+                        "valid_samples",
+                        "probabilities"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "schema": {
+                          "const": "sava.v1"
+                        },
+                        "sample_rate": {
+                          "const": 16000
+                        },
+                        "hop_samples": {
+                          "const": 640
+                        },
+                        "speech_lookahead_frames": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "input_samples": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "first_frame": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "speech_first_frame": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "turn": {
+                          "type": "array",
+                          "items": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        },
+                        "speech": {
+                          "type": "array",
+                          "items": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        },
+                        "probability": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "complete": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "schema",
+                        "sample_rate",
+                        "hop_samples",
+                        "speech_lookahead_frames",
+                        "input_samples",
+                        "first_frame",
+                        "speech_first_frame",
+                        "turn",
+                        "speech",
+                        "probability",
+                        "complete"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "cancelled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "cancelled"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "stream_id": {
+                    "type": "string"
+                  },
+                  "reset": {
+                    "type": "string"
+                  },
+                  "flush": {
+                    "type": "string"
+                  },
+                  "cancel": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audio/language": {
+      "post": {
+        "operationId": "post_v1_audio_language",
+        "summary": "Identify the spoken language",
+        "description": "Use a full build or include `voxlingua107` in a custom model set.\nConfigure the standard server with `--family voxlingua107 --task cls --mode offline\n--model lid.gguf --model-id lid`. This classifier does not use an ASR language.\n\n```sh\ncurl http://localhost:8080/v1/audio/language -F model=lid -F file=@speech.wav \\\n  -F 'allowed=[\"ru\",\"uk\"]'\n```\n\nSend multipart WAV (mono, 16 kHz, at least 8000 samples). Only the first\n30 seconds are classified. Omit `allowed` or send `[]` for all 107 labels.\nUnknown codes are errors. Probabilities are softmax over distinct allowed\nclasses, descending with checkpoint order breaking ties. Example format:\n\n```json\n{\"ranked\":[{\"language\":\"ru\",\"probability\":0.8},{\"language\":\"uk\",\"probability\":0.2}]}\n```\n\nModel reference: SpeechBrain `speechbrain/lang-id-voxlingua107-ecapa`\n(VoxLingua107, Valk & Alumäe). This implementation expects a prepared GGUF:\n`general.architecture=voxlingua107`, integer `voxlingua107.n_mels` and\n`voxlingua107.labels` (107 unique lowercase codes in classifier row order).\nThe `embedding_model.` tensors use ECAPA Blocks layout (1024 channels,\n3072 MFA, 256 embedding) with evaluation normalization folded into weights.\nThe classifier uses `classifier.hidden.{weight,bias}` (512 by 256), LeakyReLU\n(0.01), then `classifier.output.{weight,bias}` (107 by 512), also with\nnormalization folded. Raw training checkpoints are not accepted.",
+        "responses": {
+          "200": {
+            "description": "Successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ranked": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "language": {
+                            "type": "string"
+                          },
+                          "probability": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        },
+                        "required": [
+                          "language",
+                          "probability"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "ranked"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "allowed": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model",
+                  "file"
+                ]
+              }
+            }
+          }
+        }
       }
     },
     "/v1/audio/alignments": {
@@ -1261,7 +1503,7 @@
       "post": {
         "operationId": "post_v1_tasks_stream",
         "summary": "Run a generic streaming task",
-        "description": "Runs one generic request through the model's streaming interface and returns\nthe events it produced with the result. The body is the one `/v1/tasks/run`\ntakes, artifacts included, except that `audio_base64` is not read here: it is\nignored, not rejected, so audio input goes in `audio` as a server-local path.\n\nBy default the response is one JSON body, sent once the run is over:\n\n```text\n{\"events\":[{\"partial_text\":{\"text\":\"Sure\",\"language\":\"en\"},\"audio\":\"<Base64 WAV>\",\"is_final\":false},\n           {\"audio\":\"<Base64 WAV>\",\"is_final\":false},...],\n \"result\":{\"text\":\"Sure! ...\",\"language\":\"en\",\"audio\":\"<Base64 WAV>\",\"sample_rate\":24000,\"channels\":1,\n           \"timing\":{\"ttft_ms\":<ms>}}}\n```\n\nAn event has the fields it carries: `partial_text`, `audio` (a WAV of that\nevent's samples), `named_audio_outputs`, `word_timestamps` and, for a\ndiarization model, `speaker_turns`, and always `is_final`. With\n`\"include_artifacts\": true`, artifact outputs are included in `artifacts`, using\nthe same id, kind, Base64 payload and metadata as the final result. Events do not carry voice activity,\nso an event can be just `{\"is_final\":false}`.\n`result` has the fields of the `/v1/tasks/run` result, except that its `timing`\nholds only `ttft_ms`: the time from the start of the run, after the model is\nfree and loaded, to its first output (`null` for a diarization run that found\nno speaker).\n\nSet top-level `\"include_artifacts\": true` to include model artifacts in streamed\nevents and count artifact-only events toward first-output timing. It defaults to\nfalse, preserving existing event fields and timing. This applies to both JSON\nand SSE streaming responses; final-result artifact serialization is unchanged.\n\nWith `\"stream_format\": \"sse\"` at the top level of the body, the response is\nserver-sent events instead, each written as the model produces it:\n\n```bash\ncurl -N http://127.0.0.1:8080/v1/tasks/stream \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"model\": \"lfm2-audio-s2s-stream\",\n    \"stream_format\": \"sse\",\n    \"request\": {\"audio\": \"/path/to/question.wav\", \"options\": {\"return_codes\": true}}\n  }'\n```\n\n```text\ndata: {\"type\":\"task.stream.event\",\"event\":{\"partial_text\":{\"text\":\"Sure\",\"language\":\"en\"},\"audio\":\"<Base64 WAV>\",\"is_final\":false}}\ndata: {\"type\":\"task.stream.event\",\"event\":{\"audio\":\"<Base64 WAV>\",\"is_final\":false}}\n...\ndata: {\"type\":\"task.stream.done\",\"result\":{\"text\":\"Sure! ...\",\"language\":\"en\",\"audio\":\"<Base64 WAV>\",...,\"timing\":{\"ttft_ms\":<ms>}}}\ndata: [DONE]\n```\n\nEach `event` is the object the JSON response puts in `events`, in the same\norder, and `result` is the object it puts under `result`, artifacts included.\n`task.stream.done` carries the whole result on one line, so for a spoken reply\nit repeats all of the reply's audio, about 640 KB of Base64 per 10 s of 24 kHz\naudio; a client that reads lines with a fixed size limit has to allow for that.\nA client that closes the stream before `task.stream.done` gets no result.\n\nOnly the string `\"sse\"` streams. Without the field, or with `null`, the\nresponse is the JSON body, and any other value is answered with HTTP 400. This\ndiffers from `/v1/audio/speech`, which streams whenever `stream_format` is\npresent. The `Accept` header is not consulted.\n\nA request that fails before the stream starts gets the status it gets without\n`stream_format`: an unknown model, a malformed artifact, an unreadable `audio`\npath. Once the stream has started, a failure ends it with\n`data: {\"type\":\"error\",\"error\":{\"message\":\"...\"}}`, without `task.stream.done`\nor `[DONE]`; the event has no error type or status. That covers a model that\nfails to load, a request the model turns away when it runs (HTTP 400 without\n`stream_format`) and a busy model, as on streamed\n`/v1/audio/speech`. A client knows the run succeeded when it gets\n`task.stream.done`.\n\nAn SSE client that disconnects stops the run within the next event or two. A JSON\nclient does so only with `cancel_on_disconnect` on in the server config; it is off unless\nthe UI was asked for. An SSE client that stops\nreading keeps the model busy until it reads or disconnects, as on streamed `/v1/audio/speech` and\n`/v1/audio/transcriptions`, unless\n[`stream_send_timeout_ms`](README.md#stalled-streaming-clients) is set. The SSE response\ncarries `X-Accel-Buffering: no`; a proxy in front of the server must not buffer it.",
+        "description": "Runs one generic request through the model's streaming interface and returns\nthe events it produced with the result. The body is the one `/v1/tasks/run`\ntakes, artifacts included, except that `audio_base64` is not read here: it is\nignored, not rejected, so audio input goes in `audio` as a server-local path.\n\nBy default the response is one JSON body, sent once the run is over:\n\n```text\n{\"events\":[{\"partial_text\":{\"text\":\"Sure\",\"language\":\"en\"},\"audio\":\"<Base64 WAV>\",\"is_final\":false},\n           {\"audio\":\"<Base64 WAV>\",\"is_final\":false},...],\n \"result\":{\"text\":\"Sure! ...\",\"language\":\"en\",\"audio\":\"<Base64 WAV>\",\"sample_rate\":24000,\"channels\":1,\n           \"timing\":{\"ttft_ms\":<ms>}}}\n```\n\nAn event has the fields it carries: `partial_text`, `audio` (a WAV of that\nevent's samples), `named_audio_outputs`, `word_timestamps` and, for a\ndiarization model, `speaker_turns`, and always `is_final`. With\n`\"include_artifacts\": true`, artifact outputs are included in `artifacts`, using\nthe same id, kind, Base64 payload and metadata as the final result. Events do not carry voice activity,\nso an event can be just `{\"is_final\":false}`.\n`result` has the fields of the `/v1/tasks/run` result, except that its `timing`\nholds only `ttft_ms`: the time from the start of the run, after the model is\nfree and loaded, to its first output (`null` for a diarization run that found\nno speaker).\n\nSet top-level `\"include_artifacts\": true` to include model artifacts in streamed\nevents and count artifact-only events toward first-output timing. It defaults to\nfalse, preserving existing event fields and timing. This applies to both JSON\nand SSE streaming responses; final-result artifact serialization is unchanged.\n\nWith `\"stream_format\": \"sse\"` at the top level of the body, the response is\nserver-sent events instead, each written as the model produces it:\n\n```bash\ncurl -N http://127.0.0.1:8080/v1/tasks/stream \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"model\": \"lfm2-audio-s2s-stream\",\n    \"stream_format\": \"sse\",\n    \"request\": {\"audio\": \"/path/to/question.wav\", \"options\": {\"return_codes\": true}}\n  }'\n```\n\n```text\ndata: {\"type\":\"task.stream.event\",\"event\":{\"partial_text\":{\"text\":\"Sure\",\"language\":\"en\"},\"audio\":\"<Base64 WAV>\",\"is_final\":false}}\ndata: {\"type\":\"task.stream.event\",\"event\":{\"audio\":\"<Base64 WAV>\",\"is_final\":false}}\n...\ndata: {\"type\":\"task.stream.done\",\"result\":{\"text\":\"Sure! ...\",\"language\":\"en\",\"audio\":\"<Base64 WAV>\",...,\"timing\":{\"ttft_ms\":<ms>}}}\ndata: [DONE]\n```\n\nEach `event` is the object the JSON response puts in `events`, in the same\norder, and `result` is the object it puts under `result`, artifacts included.\n`task.stream.done` carries the whole result on one line, so for a spoken reply\nit repeats all of the reply's audio, about 640 KB of Base64 per 10 s of 24 kHz\naudio; a client that reads lines with a fixed size limit has to allow for that.\nA client that closes the stream before `task.stream.done` gets no result.\n\nOnly the string `\"sse\"` streams. Without the field, or with `null`, the\nresponse is the JSON body, and any other value is answered with HTTP 400. This\ndiffers from `/v1/audio/speech`, which streams whenever `stream_format` is\npresent. The `Accept` header is not consulted.\n\nA request that fails before the stream starts gets the status it gets without\n`stream_format`: an unknown model, a malformed artifact, an unreadable `audio`\npath. Once the stream has started, a failure ends it with\n`data: {\"type\":\"error\",\"error\":{\"message\":\"...\"}}`, without `task.stream.done`\nor `[DONE]`; the event has no error type or status. That covers a model that\nfails to load, a request the model turns away when it runs (HTTP 400 without\n`stream_format`) and a busy model, as on streamed\n`/v1/audio/speech`. A client knows the run succeeded when it gets\n`task.stream.done`.\n\nAn SSE client that disconnects stops the run within the next event or two. A JSON\nclient does so only with `cancel_on_disconnect` on in the server config; it is off unless\nthe UI was asked for. An SSE client that stops\nreading keeps the model busy until it reads or disconnects, as on streamed `/v1/audio/speech` and\n`/v1/audio/transcriptions`, unless\n[`stream_send_timeout_ms`](README.md#stalled-streaming-clients) is set. The SSE response\ncarries `X-Accel-Buffering: no`; a proxy in front of the server must not buffer it.\n\nFor a streaming `nemotron_3_diar` session with a Q8_0 GGUF, send mono 16 kHz\naudio to `/v1/tasks/stream` with `request.options.return_diarization_state=true`.\nKeep the final `diarization_state` artifact with id `nemotron_3_diar.replay`.\nTo continue, pass it in `request.artifacts` with **only new audio**, starting\nat offset zero. Request another checkpoint to continue again. Schema 1 binds\nthe GGUF contents, latency profile, session and decoding options and rate.\nCorruption checks are not authentication. The snapshot contains the original\nfloat PCM: treat it as private audio. Size and replay work grow with duration;\nthe request body limit applies. Replay rebuilds the cache without flushing\nthe prefix. Replace previous results with the complete new final timeline,\nsince turns at the previous end may continue or change.\n\nThe generic stream final result and transcription diarization SSE events\nalso expose `speaker_turns_seconds` (speaker_id, start, end) in sample-turn\norder, including overlaps. `speaker_count` counts distinct IDs in that\nobject, not the sum of counts across deltas.",
         "responses": {
           "200": {
             "description": "Collected JSON or live SSE.",

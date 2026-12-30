@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace engine::community_models::parakeet_tdt {
@@ -64,6 +65,9 @@ struct ParakeetConfig {
     ParakeetFrontendConfig frontend;
     ParakeetFastConformerConfig encoder;
     bool ultra = false;
+    bool unified = false;
+    int32_t auto_prompt = 127;
+    std::vector<std::pair<std::string, int32_t>> prompt_ids;
 };
 
 class TdtFrameCursor {

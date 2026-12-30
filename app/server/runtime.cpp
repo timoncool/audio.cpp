@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "engine/models/sava/session.h"
 
 #include "client_disconnect.h"
 #include "live_speech_input.h"
@@ -108,7 +109,7 @@ void validate_speech_profile(const std::string & family, engine::runtime::RunMod
         family != "parakeet_tdt" && family != "phonon2_asr") return;
     if (const auto value = find_option(options, {"return_timestamps"}))
         (void)parse_bool_option(*value, "return_timestamps");
-    if (family == "cohere_asr2" || family == "phonon2_asr") {
+    if (family == "cohere_asr2" || family == "phonon2_asr" || family == "parakeet_tdt") {
         const float limit = family == "cohere_asr2" ? 10.0f : 100.0f;
         if (const auto score = parse_finite_float_option(options, {"hotwords_score"});
             score && (*score < 0 || *score > limit))
@@ -139,7 +140,8 @@ void validate_speech_profile(const std::string & family, engine::runtime::RunMod
     if (streaming && (options.count("audio_chunk_mode") || options.count("audio_chunk_duration_sec")))
         throw InvalidRequestError(family + " audio chunk options require offline mode");
     if (family == "parakeet_tdt" || family == "phonon2_asr") {
-        if (options.count("language") || (request.text_input && !request.text_input->language.empty()))
+        if (!capabilities.supports_unified_prompt &&
+            (options.count("language") || (request.text_input && !request.text_input->language.empty())))
             throw InvalidRequestError(family + " does not support explicit language selection");
         if (family == "parakeet_tdt" && request.text_input && !request.text_input->text.empty())
             throw InvalidRequestError("Parakeet TDT does not support prompt biasing");
@@ -492,6 +494,11 @@ void ServerState::refresh_model_option_flags(LoadedModel & model) {
         "language",
         effective_override,
         model.config.path);
+    if (model.config.family == "parakeet_tdt") {
+        const auto & opts = model.config.session_options;
+        const auto it = opts.find("parakeet_tdt.require_unified");
+        model.accepts_language = it != opts.end() && engine::runtime::parse_bool_option(it->second, it->first);
+    }
     if (model.task.task == engine::runtime::VoiceTaskKind::Tts ||
         model.task.task == engine::runtime::VoiceTaskKind::VoiceCloning ||
         model.task.task == engine::runtime::VoiceTaskKind::VoiceDesign) {
@@ -2063,8 +2070,9 @@ HttpResponse ServerState::handle_vad(const HttpRequest & request) {
 
     auto & model = require_model(Value::make_object({{"model", Value::make_string(id)}}));
     auto lock = acquire_model_run(model, std::nullopt);
-    if (model.config.family != "silero_vad" || model.task.task != VoiceTaskKind::Vad)
-        throw InvalidRequestError("VAD requires silero_vad task=vad");
+    const bool sava = model.config.family == "sava" && model.task.task == VoiceTaskKind::TurnDetection;
+    if (!sava && (model.config.family != "silero_vad" || model.task.task != VoiceTaskKind::Vad))
+        throw InvalidRequestError("Expected silero_vad task=vad or sava task=turn");
     if (cancel) {
         model.vad_streams.erase(stream_id);
         return json_response("{\"cancelled\":true}");
@@ -2083,6 +2091,29 @@ HttpResponse ServerState::handle_vad(const HttpRequest & request) {
     }
     throw_if_client_disconnected();
     ensure_model_loaded_locked(model);
+    if (sava) {
+        if (!state.session) {
+            state.session = model.model->create_task_session(
+                {VoiceTaskKind::TurnDetection, RunMode::Streaming}, model_session_options(model));
+            state.session->prepare({});
+        }
+        auto & stream = dynamic_cast<engine::models::sava::ScoredTurnStream &>(*state.session);
+        if (reset || stream_id.empty()) stream.start_stream({});
+        // Bound disconnection latency also for long, one-shot uploads.
+        constexpr size_t block = 16000;
+        for (size_t i = 0; i < audio.samples.size(); i += block) {
+            throw_if_client_disconnected();
+            stream.process_audio_chunk({16000, 1, stream.input_samples(),
+                {audio.samples.begin() + i, audio.samples.begin() + std::min(audio.samples.size(), i + block)}});
+        }
+        const auto scores = flush ? stream.finalize().custom_schema_output.value().data : stream.take_scores();
+        const auto body = engine::io::json::stringify(scores);
+        throw_if_client_disconnected();
+        if (!flush) model.vad_streams.emplace(stream_id, std::move(state));
+        last_activity_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+        model.last_used_ms.store(steady_now_ms(), std::memory_order_relaxed);
+        return json_response(body);
+    }
     if (!state.session) {
         auto options = model_session_options(model);
         options.options["silero_vad.frame_scores"] = "true";

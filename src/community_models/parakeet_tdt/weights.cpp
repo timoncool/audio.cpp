@@ -94,7 +94,7 @@ modules::DepthwiseConvSubsamplingWeights load_subsampling(
 
 std::pair<std::vector<float>, std::vector<float>> fold_bn(
     const engine::assets::TensorSource & source, const std::string & dw_pfx, const std::string & bn_pfx,
-    int64_t d_model, int64_t K) {
+    int64_t d_model, int64_t K, bool unified) {
     auto bn_w = source.require_f32(bn_pfx + ".weight", {d_model});
     auto bn_b = source.require_f32(bn_pfx + ".bias", {d_model});
     auto bn_m = source.require_f32(bn_pfx + ".running_mean", {d_model});
@@ -108,13 +108,16 @@ std::pair<std::vector<float>, std::vector<float>> fold_bn(
         for (int64_t ki = 0; ki < K; ++ki)
             w_f[static_cast<size_t>(ki + c * K)] = dw_w[static_cast<size_t>(c * K + ki)];
 
-    std::vector<float> dw_b(static_cast<size_t>(d_model), 0.f);
+    auto dw_b = unified ? source.require_f32(dw_pfx + ".bias", {d_model})
+                        : std::vector<float>(static_cast<size_t>(d_model), 0.f);
     const float eps = 1e-5f;
     for (int64_t c = 0; c < d_model; ++c) {
-        float s = bn_w[static_cast<size_t>(c)] / std::sqrt(std::max(bn_v[static_cast<size_t>(c)], eps) + eps);
+        const auto channel = static_cast<size_t>(c);
+        const float variance = unified ? bn_v[channel] : std::max(bn_v[channel], eps);
+        const float s = bn_w[channel] / std::sqrt(variance + eps);
         for (int64_t ki = 0; ki < K; ++ki)
             w_f[static_cast<size_t>(ki + c * K)] *= s;
-        dw_b[static_cast<size_t>(c)] = -bn_m[static_cast<size_t>(c)] * s + bn_b[static_cast<size_t>(c)];
+        dw_b[channel] = (dw_b[channel] - bn_m[channel]) * s + bn_b[channel];
     }
     return {std::move(w_f), std::move(dw_b)};
 }
@@ -126,11 +129,20 @@ ParakeetFastConformerLayerWeights load_encoder_layer(
     const auto & enc = config.encoder;
     const int64_t h = enc.hidden_size;
     const int64_t hd = h / enc.heads;
+    const auto feed_forward_output = [&](const std::string & prefix) {
+        modules::LinearWeights output;
+        output.weight = load_half_step(store, source, prefix + ".weight", matmul_st, h, enc.intermediate_size);
+        if (config.unified) {
+            output.bias = store.make_f32(core::TensorShape::from_dims({h}),
+                scaled_f32(source.require_f32(prefix + ".bias", {h}), 0.5f));
+        }
+        return output;
+    };
     ParakeetFastConformerLayerWeights layer;
     layer.norm_ff1 = binding::norm_from_source(store, source, p + ".norm_feed_forward1", h);
-    layer.ff1_linear1 = {store.load_tensor(source, p + ".feed_forward1.linear1.weight", matmul_st, {enc.intermediate_size, h}), std::nullopt};
-    layer.ff1_linear2.weight = load_half_step(store, source, p + ".feed_forward1.linear2.weight",
-                                              matmul_st, h, enc.intermediate_size);
+    layer.ff1_linear1 = binding::linear_from_source(store, source, p + ".feed_forward1.linear1",
+        matmul_st, enc.intermediate_size, h, config.unified);
+    layer.ff1_linear2 = feed_forward_output(p + ".feed_forward1.linear2");
     layer.norm_attn = binding::norm_from_source(store, source, p + ".norm_self_att", h);
     const auto q = p + ".self_attn.q_proj.weight";
     const auto k = p + ".self_attn.k_proj.weight";
@@ -140,6 +152,13 @@ ParakeetFastConformerLayerWeights load_encoder_layer(
         qkv_type = engine::assets::TensorStorageType::F32;
     layer.self_attn.qkv_weight = store.load_tensor(source, {{q, {h, h}}, {k, {h, h}}, {v, {h, h}}}, qkv_type);
     layer.self_attn.out_weight = store.load_tensor(source, p + ".self_attn.o_proj.weight", matmul_st, {h, h});
+    if (config.unified) {
+        layer.self_attn.qkv_bias = store.load_tensor(source, {
+            {p + ".self_attn.q_proj.bias", {h}},
+            {p + ".self_attn.k_proj.bias", {h}},
+            {p + ".self_attn.v_proj.bias", {h}}}, assets::TensorStorageType::F32);
+        layer.self_attn.out_bias = store.load_f32_tensor(source, p + ".self_attn.o_proj.bias", {h});
+    }
     layer.pos_weight = store.load_tensor(source, p + ".self_attn.relative_k_proj.weight", matmul_st, {h, h});
     layer.pos_bias_u = store.load_f32_tensor(source, p + ".self_attn.bias_u", {enc.heads, hd});
     layer.pos_bias_v = store.load_f32_tensor(source, p + ".self_attn.bias_v", {enc.heads, hd});
@@ -151,13 +170,18 @@ ParakeetFastConformerLayerWeights load_encoder_layer(
     // in the conv bucket silently excludes ~3*h^2 params/layer from matmul quantization.
     layer.conv_pw1 = {store.load_tensor_as_shape(source, p + ".conv.pointwise_conv1.weight", matmul_st, {2*h, h, 1}, engine::core::TensorShape::from_dims({2*h, h})), std::nullopt};
     layer.conv_pw2 = {store.load_tensor_as_shape(source, p + ".conv.pointwise_conv2.weight", matmul_st, {h, h, 1}, engine::core::TensorShape::from_dims({h, h})), std::nullopt};
-    auto [fd_w, fd_b] = fold_bn(source, p + ".conv.depthwise_conv", p + ".conv.norm", h, enc.conv_kernel);
+    if (config.unified) {
+        layer.conv_pw1.bias = store.load_f32_tensor(source, p + ".conv.pointwise_conv1.bias", {2*h});
+        layer.conv_pw2.bias = store.load_f32_tensor(source, p + ".conv.pointwise_conv2.bias", {h});
+    }
+    auto [fd_w, fd_b] = fold_bn(source, p + ".conv.depthwise_conv", p + ".conv.norm",
+                                h, enc.conv_kernel, config.unified);
     layer.conv_dw_weight = store.make_from_f32(engine::core::TensorShape::from_dims({h, 1, enc.conv_kernel}), engine::assets::TensorStorageType::F32, std::move(fd_w));
     layer.conv_dw_bias = store.make_f32(engine::core::TensorShape::from_dims({h}), std::move(fd_b));
     layer.norm_ff2 = binding::norm_from_source(store, source, p + ".norm_feed_forward2", h);
-    layer.ff2_linear1 = {store.load_tensor(source, p + ".feed_forward2.linear1.weight", matmul_st, {enc.intermediate_size, h}), std::nullopt};
-    layer.ff2_linear2.weight = load_half_step(store, source, p + ".feed_forward2.linear2.weight",
-                                              matmul_st, h, enc.intermediate_size);
+    layer.ff2_linear1 = binding::linear_from_source(store, source, p + ".feed_forward2.linear1",
+        matmul_st, enc.intermediate_size, h, config.unified);
+    layer.ff2_linear2 = feed_forward_output(p + ".feed_forward2.linear2");
     layer.norm_out = binding::norm_from_source(store, source, p + ".norm_out", h);
     return layer;
 }
@@ -199,6 +223,10 @@ ParakeetTDTDecoderWeights load_decoder_weights(
     w.joint_enc = binding::linear_from_source(store, source, "encoder_projector", st, H, config.encoder.hidden_size, true);
     const int64_t jout = config.vocab_size + static_cast<int64_t>(config.durations.size());
     w.joint_head = binding::linear_from_source(store, source, "joint.head", st, jout, H, true);
+    if (config.unified) {
+        w.prompt_in = binding::linear_from_source(store, source, "prompt.mlp.0", st, 2048, 1152, true);
+        w.prompt_out = binding::linear_from_source(store, source, "prompt.mlp.2", st, 1024, 2048, true);
+    }
     return w;
 }
 

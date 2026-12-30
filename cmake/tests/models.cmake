@@ -1483,6 +1483,11 @@ if (nemotron_3_diar IN_LIST AUDIOCPP_LINKED_MODELS)
         tests/nemotron_3_diar/offline_feature_block_test.cpp)
 endif()
 
+if (sava IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(eng_sava_contract tests/eng_vad/sava.cpp)
+    set_tests_properties(eng_sava_contract PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # nemotron_asr
 if (nemotron_asr IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(eng_live_contract tests/eng_live/contract.cpp)

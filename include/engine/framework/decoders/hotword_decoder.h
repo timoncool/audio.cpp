@@ -15,7 +15,7 @@ namespace engine::decoders {
 struct HotwordConfig {
     enum class Scoring { PrefixBonus, RefundIncomplete };
     enum class Encoding { CaseVariants, ShortestPath };
-    enum class Input { Terms, SlashSeparated };
+    enum class Input { Terms, SlashSeparated, Vocabulary };
 
     float default_score = 2;
     float max_score = 100;

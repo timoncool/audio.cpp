@@ -99,7 +99,7 @@ engine::core::TensorValue build_fastconformer_conv_module(
     // pointwise_conv1 runs as a Linear over the feature axis, so it wants plain
     // BTC. The BTC->BCT->BTC transpose pair this used to go through cancelled
     // out exactly; only the depthwise conv below actually needs BCT.
-    auto x = engine::modules::LinearModule({input_btc.shape.dims[2], 2 * input_btc.shape.dims[2], false}).build(
+    auto x = engine::modules::LinearModule({input_btc.shape.dims[2], 2 * input_btc.shape.dims[2], weights.conv_pw1.bias.has_value()}).build(
         ctx,
         input_btc,
         weights.conv_pw1);
@@ -116,7 +116,7 @@ engine::core::TensorValue build_fastconformer_conv_module(
             .build(ctx, x, {weights.conv_dw_weight, weights.conv_dw_bias});
     x = engine::modules::TransposeModule({{0, 2, 1, 3}, 3}).build(ctx, x);
     x = engine::modules::SiluModule().build(ctx, x);
-    return engine::modules::LinearModule({d_model, d_model, false}).build(ctx, x, weights.conv_pw2);
+    return engine::modules::LinearModule({d_model, d_model, weights.conv_pw2.bias.has_value()}).build(ctx, x, weights.conv_pw2);
 }
 
 // Transformer-XL relative shift, as a pure view.
@@ -202,12 +202,12 @@ engine::core::TensorValue build_encoder_layer(
     bool use_flash_attention) {
     namespace ai = engine::modules::attention::internal;
 
-    modules::FeedForwardConfig ffn_config{hidden_size, intermediate_size, false};
+    modules::FeedForwardConfig ffn_config{hidden_size, intermediate_size, weights.ff1_linear1.bias.has_value()};
     ffn_config.activation = modules::FeedForwardActivation::Silu;
     const modules::FeedForwardModule ffn(ffn_config);
     // Both half-step residual scales are folded into the output weights.
     const auto norm1 = modules::LayerNormModule({hidden_size, 1e-5f, true, true}).build(ctx, input, weights.norm_ff1);
-    auto ff1 = ffn.build(ctx, norm1, {weights.ff1_linear1.weight, std::nullopt, weights.ff1_linear2.weight, std::nullopt});
+    auto ff1 = ffn.build(ctx, norm1, {weights.ff1_linear1.weight, weights.ff1_linear1.bias, weights.ff1_linear2.weight, weights.ff1_linear2.bias});
     auto x = modules::AddModule().build(ctx, input, ff1);
 
     auto attn_input = engine::modules::LayerNormModule({hidden_size, 1.0e-5f, true, true}).build(ctx, x, weights.norm_attn);
@@ -220,7 +220,7 @@ engine::core::TensorValue build_encoder_layer(
     }
     // One [hidden, 3*hidden] matmul instead of three separate [hidden, hidden]
     // matmuls — see the load-time fusion comment in weights.cpp's load_encoder_layer.
-    auto qkv = engine::modules::LinearModule({hidden_size, 3 * hidden_size, false}).build(ctx, attn_input, {*weights.self_attn.qkv_weight, std::nullopt});
+    auto qkv = engine::modules::LinearModule({hidden_size, 3 * hidden_size, weights.self_attn.qkv_bias.has_value()}).build(ctx, attn_input, {*weights.self_attn.qkv_weight, weights.self_attn.qkv_bias});
 
     // Read q/k/v out of the fused [seq, 3*hidden] result as strided views that
     // are already in per-head [heads, seq, head_dim] order, instead of slicing
@@ -298,7 +298,7 @@ engine::core::TensorValue build_encoder_layer(
     }
     context = ai::ensure_contiguous_layout(ctx, context);
     context = engine::core::reshape_tensor(ctx, context, engine::core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], hidden_size}));
-    auto attn_output = engine::modules::LinearModule({hidden_size, hidden_size, false}).build(ctx, context, {weights.self_attn.out_weight, std::nullopt});
+    auto attn_output = engine::modules::LinearModule({hidden_size, hidden_size, weights.self_attn.out_bias.has_value()}).build(ctx, context, {weights.self_attn.out_weight, weights.self_attn.out_bias});
 
     x = engine::core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, attn_output.tensor), x.shape, GGML_TYPE_F32);
 
@@ -307,7 +307,7 @@ engine::core::TensorValue build_encoder_layer(
     x = engine::core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, conv.tensor), x.shape, GGML_TYPE_F32);
 
     const auto norm2 = modules::LayerNormModule({hidden_size, 1e-5f, true, true}).build(ctx, x, weights.norm_ff2);
-    auto ff2 = ffn.build(ctx, norm2, {weights.ff2_linear1.weight, std::nullopt, weights.ff2_linear2.weight, std::nullopt});
+    auto ff2 = ffn.build(ctx, norm2, {weights.ff2_linear1.weight, weights.ff2_linear1.bias, weights.ff2_linear2.weight, weights.ff2_linear2.bias});
     x = modules::AddModule().build(ctx, x, ff2);
 
     return engine::modules::LayerNormModule({hidden_size, 1.0e-5f, true, true}).build(ctx, x, weights.norm_out);

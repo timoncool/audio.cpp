@@ -27,6 +27,8 @@ struct ParakeetDecodeOptions {
     int64_t audio_end_sample = -1;
     ParakeetWordEnd word_end = ParakeetWordEnd::NextWord;
     std::shared_ptr<const decoders::HotwordBias> hotwords;
+    int32_t prompt_id = -1;
+    std::shared_ptr<const std::atomic<bool>> cancel_flag;
 };
 
 struct ParakeetDecodedText {
@@ -90,6 +92,9 @@ private:
     int32_t pending_input_token_ = 0;
     bool predictor_cache_valid_ = false;
     bool state_initialized_ = false;
+    int32_t active_prompt_ = -1;
+    std::array<float, 128> prompt_{};
+    void bind_prompt(int32_t prompt_id);
     std::shared_ptr<const decoders::HotwordBias> hotwords_;
     int32_t hotword_state_ = 0;
     int32_t select_token();

@@ -175,6 +175,103 @@ void test_ultra(const std::filesystem::path & root) {
     }
 }
 
+void test_unified(const std::filesystem::path & root) {
+    using namespace engine::community_models::parakeet_tdt;
+    constexpr char variant[] = "nemotron-labs-unified-asr-0.6b";
+    write(root / "config.json", config("", R"(,"variant":"nemotron-labs-unified-asr-0.6b")"));
+    {
+        engine::model_spec::ScopedSpecOverride spec(
+            std::filesystem::path(ENGINE_REPO_ROOT) / "model_specs/parakeet_tdt.json", root);
+        engine::test::require(!load_parakeet_assets(root)->config.unified, "JSON variant cannot enable Unified");
+    }
+    const char * languages[] = {"bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu",
+        "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"};
+    const auto path = root / "invalid-unified.gguf";
+    gguf_context_ptr header(gguf_init_empty());
+    auto * meta = header.get();
+    gguf_set_val_str(meta, "general.architecture", "parakeet");
+    gguf_set_val_str(meta, "stt.variant", variant);
+    gguf_set_val_str(meta, "stt.parakeet.head_kind", "tdt");
+    ggml_context_ptr context(ggml_init({1024 * 1024, nullptr, false}));
+    auto * projection = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, 32, 32);
+    ggml_set_name(projection, "prompt.mlp.0.weight");
+    ggml_set_zero(projection);
+    gguf_add_tensor(meta, projection);
+    const auto reject = [&](const char * expected, const char * family = "parakeet_tdt") {
+        engine::test::require(gguf_write_to_file(meta, path.string().c_str(), false), "write Unified fixture");
+        try {
+            (void)load_parakeet_assets(path, family);
+        } catch (const std::runtime_error & error) {
+            engine::test::require(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            return;
+        }
+        throw std::runtime_error("invalid Unified fixture accepted");
+    };
+    reject("variant/head");
+    gguf_set_val_str(meta, "stt.parakeet.head_kind", "rnnt");
+    reject("requires parakeet_tdt", "phonon2_asr");
+    gguf_set_val_str(meta, "stt.variant", "tdt-0.6b-v3");
+    reject("variant/head");
+    gguf_set_val_str(meta, "stt.variant", variant);
+    gguf_set_val_u32(meta, "stt.parakeet.prompt.num_prompts", 128);
+    gguf_set_val_u32(meta, "stt.parakeet.prompt.hidden", 2048);
+    gguf_set_val_str(meta, "stt.parakeet.prompt.field", "target_lang");
+    gguf_set_val_str(meta, "stt.parakeet.prompt.activation", "relu");
+    gguf_set_val_u32(meta, "stt.parakeet.prompt.auto_id", 127);
+    gguf_set_arr_str(meta, "general.languages", languages, 24);
+    reject("25 Nemotron Unified languages");
+    gguf_set_arr_str(meta, "general.languages", languages, std::size(languages));
+    std::vector<std::string> keys(std::begin(languages), std::end(languages));
+    while (keys.size() < 118) keys.push_back("alias" + std::to_string(keys.size()));
+    std::vector<const char *> locales;
+    std::vector<int32_t> ids;
+    for (const auto & key : keys) {
+        locales.push_back(key.c_str());
+        ids.push_back(static_cast<int32_t>(ids.size()));
+    }
+    gguf_set_arr_str(meta, "stt.parakeet.prompt.dictionary.locales", locales.data(), locales.size());
+    const auto set_ids = [&](size_t count) {
+        gguf_set_arr_data(meta, "stt.parakeet.prompt.dictionary.indices", GGUF_TYPE_INT32, ids.data(), count);
+    };
+    set_ids(117);
+    reject("dictionary length");
+    ids.back() = 128;
+    set_ids(118);
+    reject("prompt entry");
+    ids.back() = 0;
+    ids.front() = 127;
+    set_ids(118);
+    reject("language slot");
+    ids.front() = 0;
+    set_ids(118);
+    reject("Invalid Nemotron Unified tensor: prompt.mlp.0.weight");
+
+    if (const auto * file = std::getenv("SPEECH_UNIFIED_GGUF")) {
+        const auto model = load_parakeet_assets(file);
+        const auto & cfg = model->config;
+        engine::test::require(cfg.unified && !cfg.ultra && cfg.variant == variant && cfg.durations.empty() &&
+            cfg.encoder.subsampling_scale_mode == ParakeetSubsamplingScaleMode::FromConfig &&
+            cfg.encoder.scale_input && cfg.auto_prompt == 127 && cfg.vocab_size == 4096 &&
+            cfg.blank_token_id == 4095 && cfg.decoder_layers == 2 && cfg.decoder_hidden_size == 640,
+            "native Unified RNN-T configuration");
+        engine::test::require(model->special_token_ids.at(0) && model->special_token_ids.at(4095) &&
+            !model->special_token_ids.at(1) && !model->special_token_ids.at(2), "preserve Unified text tokens");
+        const std::map<std::string, int32_t> prompts(cfg.prompt_ids.begin(), cfg.prompt_ids.end());
+        for (const auto * language : languages)
+            engine::test::require(prompts.at(language) >= 0 && prompts.at(language) < 127, language);
+        engine::test::require(prompts.at("en") == 0 && prompts.at("en-US") == 0 && prompts.at("English") == 0 &&
+            prompts.at("de-DE") == prompts.at("de") && prompts.at("fr-FR") == prompts.at("fr"),
+            "trained Unified aliases");
+        for (const auto * key : {"es-ES", "en-GB", "pt-BR", "fr-CA"})
+            engine::test::require(!prompts.count(key), "untrained locale not exposed");
+        for (const auto * name : {"prompt.mlp.0.weight", "prompt.mlp.2.weight"}) {
+            const auto values = model->source->require_f32(name);
+            engine::test::require(!values.empty(), name);
+            for (const float value : values) engine::test::require(std::isfinite(value), name);
+        }
+    }
+}
+
 void test_tdt_budget() {
     using namespace engine::community_models::parakeet_tdt;
     ParakeetConfig cfg;
@@ -513,6 +610,7 @@ int main() {
     try {
         test_config(root);
         test_ultra(root);
+        test_unified(root);
         test_tdt_budget();
         test_weight_storage(root);
         test_token_duration_timestamps();

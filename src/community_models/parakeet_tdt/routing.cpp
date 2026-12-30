@@ -105,11 +105,19 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_family_loader(std::string famil
     if (family == "parakeet_tdt") {
         config.refine_capabilities = [](const auto & assets, auto & caps) {
             caps.supports_native_vad = assets.config.ultra;
+            caps.supports_unified_prompt = assets.config.unified;
+            if (assets.config.unified) {
+                caps.languages.clear();
+                for (const auto & entry : assets.config.prompt_ids) caps.languages.push_back(entry.first);
+            }
         };
         config.refine_metadata = [](const auto & assets, auto & info) {
             if (assets.config.ultra) {
                 info.variant = "Parakeet Ultra 0.6B";
                 info.description = "Parakeet-TDT ASR with native pre-encoder speech probabilities";
+            } else if (assets.config.unified) {
+                info.variant = "Nemotron Labs Unified ASR 0.6B";
+                info.description = "Multilingual FastConformer RNN-T ASR with a source language prompt";
             }
         };
     }

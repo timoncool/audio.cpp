@@ -55,7 +55,9 @@ struct ParakeetTDTDecoderWeights {
     std::shared_ptr<const Predictor> predictor;
     engine::modules::LinearWeights decoder_projector;
     engine::modules::LinearWeights joint_enc;    // encoder_projector: 1024→640
-    engine::modules::LinearWeights joint_head;   // 640→8198
+    engine::modules::LinearWeights joint_head;   // vocabulary plus duration logits, if any
+    modules::LinearWeights prompt_in;
+    modules::LinearWeights prompt_out;
 };
 
 struct ParakeetWeights {

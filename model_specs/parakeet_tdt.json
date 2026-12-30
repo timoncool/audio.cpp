@@ -55,6 +55,21 @@
   "options": {
     "request": [
       {
+        "name": "hotwords",
+        "type": "string",
+        "description": "Explicit case-sensitive vocabulary as JSON terms; phrases may contain spaces.",
+        "required": false
+      },
+      {
+        "name": "hotwords_score",
+        "type": "float",
+        "description": "Parakeet native matching-piece logit bonus; duration scores and blank are not biased.",
+        "required": false,
+        "min": 0,
+        "max": 100,
+        "default": 2.0
+      },
+      {
         "name": "return_timestamps",
         "type": "bool",
         "description": "Accepted for CLI --words-out compatibility. Word timestamps are always returned, including when false or omitted.",
@@ -102,6 +117,12 @@
         "name": "require_ultra",
         "type": "bool",
         "description": "When specified, require the validated Ultra GGUF with a native VAD head (true), or a non-Ultra model (false). Never changes model selection.",
+        "required": false
+      },
+      {
+        "name": "require_unified",
+        "type": "bool",
+        "description": "When specified, require the validated Unified RNN-T GGUF (true), or a non-Unified model (false). Never changes model selection.",
         "required": false
       },
       {

@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "family": "sava",
+  "display_name": "SAVA",
+  "description": "Causal speech and end-of-turn probabilities at 40 ms resolution, with separate clocks for both outputs.",
+  "category": "audio_tools",
+  "status": "supported",
+  "tasks": [
+    "turn"
+  ],
+  "modes": [
+    "offline",
+    "streaming"
+  ],
+  "languages": [
+    "auto"
+  ],
+  "capabilities": {
+    "turn": [
+      "turn_decision"
+    ]
+  },
+  "runtime": {
+    "tags": [
+      "gguf"
+    ]
+  },
+  "options": {
+    "request": [
+      {
+        "name": "threshold",
+        "type": "float",
+        "description": "Completion probability threshold; a decision is complete only when probability exceeds this value.",
+        "required": false,
+        "default": 0.5,
+        "min": 0,
+        "max": 1
+      }
+    ],
+    "session": [],
+    "load": []
+  },
+  "package_defaults": {
+    "download": {
+      "kind": "huggingface_snapshot",
+      "repo": "handy-computer/sava-gguf",
+      "revision": "14148ff23a26fb049b8491388b9b23c3ddd05834",
+      "gated": false
+    }
+  },
+  "packages": [
+    {
+      "id": "sava_q8_0",
+      "display_name": "SAVA Q8_0",
+      "default": true,
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "sava",
+      "files": [
+        "sava-Q8_0.gguf"
+      ]
+    },
+    {
+      "id": "sava_f16",
+      "display_name": "SAVA F16",
+      "default": false,
+      "format": "gguf",
+      "precision": "f16",
+      "target_directory": "sava-f16",
+      "files": [
+        "sava-F16.gguf"
+      ]
+    }
+  ],
+  "dependencies": [],
+  "ui": {
+    "tags": [
+      "GGUF"
+    ],
+    "docs": [
+      "docs/models/sava.md"
+    ],
+    "recommended_package": "sava_q8_0"
+  },
+  "sources": [
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "tensors": {
+        "weights": {
+          "source": "weights:",
+          "prefix": "weights"
+        }
+      }
+    }
+  ]
+}

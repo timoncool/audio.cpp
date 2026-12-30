@@ -1057,6 +1057,17 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
+audiocpp_add_model(sava
+    SOURCES
+        src/models/sava/graph.cpp
+        src/models/sava/runtime.cpp
+        src/models/sava/session.cpp
+    INCLUDES
+        engine/models/sava/session.h
+    LOADERS
+        engine::models::sava::make_sava_loader
+)
+
 audiocpp_add_model(smart_turn
     SOURCES
         src/models/smart_turn/runtime.cpp

@@ -127,6 +127,7 @@ void validate_session_option_keys(
         // We verify the value against the actual GGUF below, even when
         // reading an older package without the key in its embedded schema.
         validation_options.options.erase("parakeet_tdt.require_ultra");
+        validation_options.options.erase("parakeet_tdt.require_unified");
     }
     const std::string family_prefix = contract.metadata.family + ".";
     for (const auto & [key, _] : validation_options.options) {
@@ -168,6 +169,9 @@ std::unordered_map<std::string, std::string> normalize_request_options(
     if (contract.request_option_keys.find("return_timestamps") == contract.request_option_keys.end()) {
         validation_options.erase("return_timestamps");
     }
+    // The stock contract must not advertise a prompt on the v3/Ultra checkpoints.
+    // Check this key against the loaded prompt table in decode_options_for_request.
+    if (contract.metadata.family == "parakeet_tdt") validation_options.erase("language");
     runtime::validate_spec_backed_request_options(
         validation_options,
         contract,
@@ -354,6 +358,12 @@ ParakeetTDTSessionBase::ParakeetTDTSessionBase(
             throw std::runtime_error("parakeet_tdt.require_ultra does not match the loaded GGUF");
         }
     }
+    if (const auto requested = runtime::find_option(options.options, {"parakeet_tdt.require_unified"})) {
+        if (option_prefix_ != "parakeet_tdt." ||
+            runtime::parse_bool_option(*requested, "parakeet_tdt.require_unified") != assets_->config.unified) {
+            throw std::runtime_error("parakeet_tdt.require_unified does not match the loaded GGUF");
+        }
+    }
     if (assets_->config.ultra && runtime::find_option(options.options, {option_prefix_ + "vad_model_path"})) {
         throw std::runtime_error("Parakeet Ultra uses its own VAD head, not an external model");
     }
@@ -387,6 +397,25 @@ runtime::RunMode ParakeetTDTSessionBase::run_mode_impl() const { return task_.mo
 
 ParakeetDecodeOptions ParakeetTDTSessionBase::decode_options_for_request(const runtime::TaskRequest & request) const try {
     ParakeetDecodeOptions opts;
+    opts.cancel_flag = request.cancel_flag;
+    if (option_prefix_ == "parakeet_tdt.") {
+        auto language = runtime::find_option(request.options, {"language"}).value_or("");
+        if (request.text_input && !request.text_input->language.empty()) {
+            if (!language.empty() && request.text_input->language != language)
+                throw runtime::InvalidRequestError("Conflicting Parakeet language prompts");
+            language = request.text_input->language;
+        }
+        if (!language.empty()) {
+            if (!assets_->config.unified)
+                throw runtime::InvalidRequestError("Language prompts require a Unified checkpoint");
+            const auto & prompts = assets_->config.prompt_ids;
+            const auto it = std::find_if(prompts.begin(), prompts.end(),
+                [&](const auto & entry) { return entry.first == language; });
+            if (language != "auto" && it == prompts.end())
+                throw runtime::InvalidRequestError("Unsupported Unified language: " + language);
+            opts.prompt_id = language == "auto" ? assets_->config.auto_prompt : it->second;
+        }
+    }
     if (const auto value = runtime::parse_i64_option(request.options, {"max_tokens"})) {
         if (*value < 0) { throw runtime::InvalidRequestError("Parakeet TDT max_tokens must be non-negative"); }
         opts.max_tokens = *value;
@@ -450,7 +479,7 @@ ParakeetTDTOfflineSession::ParakeetTDTOfflineSession(
         duration_option(
             this->options(),
             option_prefix_ + "audio_chunk_threshold_sec",
-            kDefaultAudioChunkThresholdSec,
+            assets_->config.unified ? 120.f : kDefaultAudioChunkThresholdSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     if (assets_->config.ultra) {
@@ -954,25 +983,34 @@ ParakeetTDTStreamingSession::ParakeetTDTStreamingSession(
         duration_option(
             this->options(),
             option_prefix_ + "audio_chunk_duration_sec",
-            kDefaultCenterDurationSec,
+            assets_->config.unified ? 1.04f : kDefaultCenterDurationSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     left_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
             option_prefix_ + "left_context_sec",
-            kDefaultLeftContextSec,
+            assets_->config.unified ? 5.6f : kDefaultLeftContextSec,
             0.f),
         sample_rate);
     right_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
             option_prefix_ + "right_context_sec",
-            kDefaultRightContextSec,
+            assets_->config.unified ? 1.04f : kDefaultRightContextSec,
             0.f),
         sample_rate);
     if (assets_->config.ultra) {
         check_ultra_windows(center_samples_, left_context_samples_, right_context_samples_);
+    } else if (assets_->config.unified) {
+        constexpr int trained[][2] = {{13,13}, {7,7}, {2,5}, {1,3}, {1,2}, {1,1}};
+        if (left_context_samples_ != 70 * kUltraHop ||
+            std::none_of(std::begin(trained), std::end(trained), [&](const auto & preset) {
+                return center_samples_ == preset[0] * kUltraHop &&
+                       right_context_samples_ == preset[1] * kUltraHop;
+            })) {
+            throw std::runtime_error("Unified requires a trained (left, chunk, right) streaming window");
+        }
     }
 }
 

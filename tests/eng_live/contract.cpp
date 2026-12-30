@@ -8,6 +8,7 @@
 #include "engine/framework/runtime/registry.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/core/backend.h"
+#include "engine/community_models/parakeet_tdt/assets.h"
 #include <cmath>
 #include <thread>
 #include <cstdlib>
@@ -128,6 +129,122 @@ void check_recording(const char * package, const char * recording, const std::st
     std::cout << "Nemotron CPU recording: " << expected << '\n';
 }
 
+void check_vocabulary(const char * path, const char * recording) {
+    auto registry = runtime::make_default_registry();
+    runtime::ModelLoadRequest load;
+    load.model_path = std::filesystem::u8path(path);
+    load.family_hint = "parakeet_tdt";
+    auto model = registry.load(load);
+    runtime::SessionOptions options;
+    options.backend.type = core::BackendType::Cpu;
+    options.backend.threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    options.options["parakeet_tdt.require_ultra"] = "false";
+    options.options["parakeet_tdt.require_unified"] = "false";
+    auto file = model->create_task_session({runtime::VoiceTaskKind::Asr, runtime::RunMode::Offline}, options);
+    auto & session = dynamic_cast<runtime::IOfflineVoiceTaskSession &>(*file);
+    auto wav = audio::read_wav_f32(std::filesystem::u8path(recording));
+    runtime::TaskRequest input;
+    input.audio_input = runtime::AudioBuffer{wav.sample_rate, wav.channels, std::move(wav.samples)};
+    session.prepare(runtime::build_preparation_request(*input.audio_input));
+    const auto original = session.run(input);
+    input.option_arrays["hotwords"] = {"Mister Quilter", "classes"};
+    input.options["hotwords_score"] = "0";
+    const auto disabled = session.run(input);
+    if (original.text_output.value().text != disabled.text_output.value().text || original.word_timestamps.empty())
+        throw std::runtime_error("neutral score changed Parakeet output");
+    input.options["hotwords_score"] = "12";
+    input.option_arrays["hotwords"] = {"Mr", "Quilter", "welcome", "Quilter"};
+    const auto biased = session.run(input);
+    std::cout << "V3 stock=" << original.text_output.value().text << " biased=" << biased.text_output.value().text << std::endl;
+    if (biased.text_output.value().text == original.text_output.value().text || biased.word_timestamps.empty())
+        throw std::runtime_error("dictionary not applied");
+    input.option_arrays.clear();
+    input.options.clear();
+    if (session.run(input).text_output.value().text != original.text_output.value().text)
+        throw std::runtime_error("vocabulary leaked into the next request");
+    input.option_arrays["hotwords"] = {"Mr", "Quilter"};
+    input.options["hotwords_score"] = "100";
+    std::fill(input.audio_input->samples.begin(), input.audio_input->samples.end(), 0.f);
+    if (!session.run(input).text_output.value().text.empty())
+        throw std::runtime_error("vocabulary turned silence into speech");
+}
+
+void check_unified(const char * path, const char * recording) {
+    auto registry = runtime::make_default_registry();
+    runtime::ModelLoadRequest load;
+    load.model_path = std::filesystem::u8path(path);
+    load.family_hint = "parakeet_tdt";
+    auto model = registry.load(load);
+    if (model->capabilities().supports_native_vad || !model->capabilities().supports_unified_prompt ||
+        model->metadata().variant.find("Unified") == std::string::npos)
+        throw std::runtime_error("wrong Unified GGUF capabilities");
+    const runtime::TaskSpec streaming{runtime::VoiceTaskKind::Asr, runtime::RunMode::Streaming};
+    const runtime::TaskSpec offline{runtime::VoiceTaskKind::Asr, runtime::RunMode::Offline};
+    runtime::SessionOptions options;
+    options.backend.type = core::BackendType::Cpu;
+    options.backend.threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    options.options["parakeet_tdt.require_unified"] = "false";
+    try {
+        (void)model->create_task_session(streaming, options);
+        throw std::logic_error("Unified was accepted as v3");
+    } catch (const std::runtime_error & e) {
+        if (std::string(e.what()).find("require_unified") == std::string::npos) throw;
+    }
+    options.options["parakeet_tdt.require_unified"] = "true";
+    auto wav = audio::read_wav_f32(std::filesystem::u8path(recording));
+    if (wav.channels != 1 || wav.sample_rate != 16000 || wav.samples.empty())
+        throw std::runtime_error("expected a mono 16 kHz English speech clip");
+    runtime::AudioBuffer input{wav.sample_rate, wav.channels, std::move(wav.samples)};
+    auto prepared = runtime::build_preparation_request(input);
+    const auto verify = [](const runtime::TaskResult & result, int preset) {
+        const auto text = result.text_output.value().text;
+        std::cout << "Unified " << preset << ": " << text << " (" << result.word_timestamps.size()
+                  << " words)" << std::endl;
+        if (text.empty() || result.word_timestamps.empty() || result.native_vad)
+            throw std::runtime_error("incomplete Unified result");
+    };
+    runtime::TaskRequest request;
+    {
+        auto file = model->create_task_session(offline, options);
+        auto & session = dynamic_cast<runtime::IOfflineVoiceTaskSession &>(*file);
+        request.audio_input = input;
+        session.prepare(prepared);
+        request.options["language"] = "ja";
+        try {
+            (void)session.run(request);
+            throw std::logic_error("an untrained language was accepted");
+        } catch (const std::runtime_error & e) {
+            if (std::string(e.what()).find("Unified language") == std::string::npos) throw;
+        }
+        request.options["language"] = "auto";
+        verify(session.run(request), -1);
+        request.options["language"] = "en";
+        verify(session.run(request), 0);
+        request.audio_input.reset();
+    }
+    options.options["parakeet_tdt.right_context_sec"] = "0.32";
+    try {
+        (void)model->create_task_session(streaming, options);
+        throw std::logic_error("untrained window was accepted");
+    } catch (const std::runtime_error & e) {
+        if (std::string(e.what()).find("trained") == std::string::npos) throw;
+    }
+    constexpr int trained[][2] = {{13,13}, {7,7}, {2,5}, {1,3}, {1,2}, {1,1}};
+    for (const auto & window : trained) {
+        options.options["parakeet_tdt.audio_chunk_duration_sec"] = std::to_string(window[0] * 0.08);
+        options.options["parakeet_tdt.right_context_sec"] = std::to_string(window[1] * 0.08);
+        auto base = model->create_task_session(streaming, options);
+        auto & stream = dynamic_cast<runtime::IStreamingVoiceTaskSession &>(*base);
+        stream.prepare(prepared);
+        stream.start_stream(request);
+        for (size_t at = 0; at < input.samples.size(); at += 3197) {
+            (void)stream.process_audio_chunk({16000, 1, static_cast<int64_t>(at),
+                {input.samples.begin() + at, input.samples.begin() + std::min(at + 3197, input.samples.size())}});
+        }
+        verify(stream.finish_stream(), (window[0] + window[1]) * 80);
+    }
+}
+
 void check_ultra(const char * path, const char * recording) {
     auto registry = runtime::make_default_registry();
     runtime::ModelLoadRequest load;
@@ -238,7 +355,26 @@ void check_ultra(const char * path, const char * recording) {
     std::cout << "Ultra file, buffered streaming, reset, cancellation, native VAD: " << p.size() << " frames\n";
 }
 
+void check_unified_cursor() {
+    community_models::parakeet_tdt::ParakeetConfig config;
+    config.unified = true;
+    config.durations.clear();
+    config.max_symbols_per_step = 2;
+    community_models::parakeet_tdt::TdtFrameCursor cursor(config, 3);
+    cursor.advance(false, 0);
+    if (cursor.frame() != 0) throw std::runtime_error("RNN-T advanced on first emission");
+    cursor.advance(true, 0);
+    if (cursor.frame() != 1) throw std::runtime_error("RNN-T blank did not advance");
+    cursor.advance(false, 0);
+    if (cursor.frame() != 1) throw std::runtime_error("RNN-T symbol budget not reset");
+    cursor.advance(false, 0);
+    if (!cursor.active() || cursor.frame() != 2) throw std::runtime_error("RNN-T symbol cap skipped tail");
+    cursor.advance(true, 0);
+    if (cursor.active() || cursor.frame() != 3) throw std::runtime_error("RNN-T overran tail");
+}
+
 int main(int argc, char ** argv) try {
+    check_unified_cursor();
     const auto assets = std::make_shared<NemotronASRAssets>();
     const NemotronFrontend frontend(assets);
     const auto & config = assets->config.frontend;
@@ -298,12 +434,17 @@ int main(int argc, char ** argv) try {
     const auto stock = model_spec::model_contract("parakeet_tdt").value();
     if (stock.capabilities.supported_tasks.size() != 1 ||
         stock.capabilities.supported_tasks.front().task != runtime::VoiceTaskKind::Asr ||
+        !stock.session_option_keys.count("parakeet_tdt.require_unified") ||
+        !stock.request_option_keys.count("hotwords") ||
         !stock.session_option_keys.count("parakeet_tdt.require_ultra") ||
         !stock.session_option_keys.count("parakeet_tdt.vad_model_path"))
         throw std::runtime_error("Parakeet TDT external VAD is not an Ultra head");
     std::cout << "Nemotron deltas, words, tail, reset, isolation, cancellation; Parakeet ASR contract OK\n";
     const auto * ultra = std::getenv("SPEECH_ULTRA_GGUF");
     const auto * wav = std::getenv("SPEECH_ULTRA_WAV");
+    const auto * unified = std::getenv("SPEECH_UNIFIED_GGUF");
+    if (const auto * v3 = std::getenv("SPEECH_V3_GGUF"); v3 && wav) check_vocabulary(v3, wav);
+    if (unified && wav) check_unified(unified, wav);
     if (ultra && wav) check_ultra(ultra, wav);
     if (argc == 4 && std::string(argv[1]) == "--compare-parakeet") {
         compare_parakeet(std::filesystem::u8path(argv[2]), std::filesystem::u8path(argv[3]));
@@ -312,7 +453,8 @@ int main(int argc, char ** argv) try {
     } else if (argc != 1) {
         throw std::runtime_error("expected: eng_live_contract [package speech.wav final_phrase | --compare-parakeet v3.gguf ultra.gguf]");
     } else {
-        if (!ultra || !wav) std::cout << "Contract only; no model inference\n";
+        if (!wav || (!ultra && !unified && !std::getenv("SPEECH_V3_GGUF")))
+            std::cout << "Contract only; no model inference\n";
     }
     return 0;
 } catch (const std::exception & error) {

@@ -106,6 +106,15 @@ std::vector<Term> parse(const std::string & value, const HotwordConfig & config)
             start = end + 1;
         }
     }
+    // A saved explicit vocabulary is not a short list of prompt hints.
+    // Keep every case-sensitive term. Token paths are de-duplicated below.
+    if (config.input == HotwordConfig::Input::Vocabulary) {
+        for (const auto & term : out) {
+            if (term.word.empty() || term.word.find('\0') != std::string::npos)
+                throw std::runtime_error("empty or malformed vocabulary entry");
+        }
+        return out;
+    }
     std::vector<Term> distinct;
     std::unordered_set<std::string> seen;
     for (auto & entry : out) {
@@ -249,7 +258,7 @@ std::shared_ptr<const HotwordBias> HotwordDecoder::prepare(const runtime::TaskRe
     const auto array = request.option_arrays.find("hotwords");
     const bool prompt = scalar == request.options.end() && array == request.option_arrays.end();
     const bool slash = config_.input == HotwordConfig::Input::SlashSeparated;
-    if (prompt && (slash || !request.text_input)) return {};
+    if (prompt && (config_.input != HotwordConfig::Input::Terms || !request.text_input)) return {};
     std::string serialized;
     if (scalar == request.options.end() && !prompt) {
         if (slash) return {};
@@ -262,7 +271,8 @@ std::shared_ptr<const HotwordBias> HotwordDecoder::prepare(const runtime::TaskRe
     if (input.empty()) return {};
     if (score == 0 && config_.skip_disabled_input) return {};
     std::lock_guard<std::mutex> lock(mutex_);
-    if (score == cached_score_ && cached_input_ == input) return cached_;
+    const bool private_list = config_.input == HotwordConfig::Input::Vocabulary;
+    if (!private_list && score == cached_score_ && cached_input_ == input) return cached_;
     std::vector<Term> terms;
     try {
         if (input.size() > config_.max_input_bytes) throw InvalidRequestError("Hotwords input exceeds byte limit");
@@ -321,6 +331,7 @@ std::shared_ptr<const HotwordBias> HotwordDecoder::prepare(const runtime::TaskRe
             queue.push(child);
         }
     }
+    if (private_list) return nodes.size() > 1 ? bias : nullptr;
     cached_input_ = input;
     cached_score_ = score;
     cached_ = nodes.size() > 1 ? bias : nullptr;
