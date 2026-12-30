@@ -9,6 +9,7 @@
 #include "engine/framework/modules/structural_modules.h"
 #include "engine/framework/modules/weight_binding.h"
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -69,7 +70,8 @@ EcapaRuntime::EcapaRuntime(const assets::TensorSource & source, core::ExecutionC
     auto & w = *weights_;
     auto & store = w.store;
     const auto & opt = options_;
-    const bool blocks = opt.layout == CheckpointLayout::Blocks;
+    const bool speech = opt.layout == CheckpointLayout::SpeechBrain;
+    const bool blocks = opt.layout == CheckpointLayout::Blocks || speech;
     const bool sequential = opt.layout == CheckpointLayout::SequentialLayers;
     const auto c = config.channels;
     const auto se = config.se_channels;
@@ -89,7 +91,7 @@ EcapaRuntime::EcapaRuntime(const assets::TensorSource & source, core::ExecutionC
         result.fast = !blocks;
         const auto pad = blocks ? 0 : dilation * (k - 1) / 2;
         result.config = {in, out, k, 1, static_cast<int>(pad), static_cast<int>(dilation), true};
-        if (!opt.kernel_first && !matrix) {
+        if (!speech && !opt.kernel_first && !matrix) {
             result.weights = binding::conv1d_from_source(store, source, name, opt.conv_type, out, in, k, true);
             return result;
         }
@@ -109,19 +111,34 @@ EcapaRuntime::EcapaRuntime(const assets::TensorSource & source, core::ExecutionC
         result.weights.bias = store.load_f32_tensor(source, bias, {out});
         return result;
     };
-    auto tdnn = [&](const std::string & key, int64_t out, int64_t in, int64_t kernel) {
-        auto layer = conv(key + ".conv", out, in, kernel);
+    auto affine = [&](const std::string & key, int64_t channels) {
+        const auto base = opt.prefix + key + ".bn.";
+        if (consumed) {
+            consumed->insert(base + "scale");
+            consumed->insert(base + "shift");
+        }
+        return ChannelAffineWeights{store.load_f32_tensor(source, base + "scale", {channels}),
+                                    store.load_f32_tensor(source, base + "shift", {channels})};
+    };
+    auto tdnn = [&](const std::string & key, int64_t out, int64_t in, int64_t kernel, int64_t dilation = 1) {
+        auto layer = conv(speech && kernel == 1 ? key : key + ".conv", out, in, kernel, dilation);
+        if (speech) layer.norm = affine(key, out);
         if (!blocks) layer.norm = binding::batch_norm_eval_from_source(store, source, opt.prefix + key + ".bn", out, 1e-5f);
         return layer;
     };
-    w.input = tdnn(blocks ? "blocks.0" : "layer1", c, config.feature_dim, config.input_kernel);
+    const std::string block_prefix = speech ? "blk." : "blocks.";
+    w.input = tdnn(blocks ? block_prefix + "0" : "layer1", c, config.feature_dim, config.input_kernel);
     for (size_t i = 0; i < w.blocks.size(); ++i) {
         auto & layer = w.blocks[i];
-        std::string base = blocks ? "blocks." + std::to_string(i + 1) + "." : "layer" + std::to_string(i + 2) + ".";
+        std::string base = blocks ? block_prefix + std::to_string(i + 1) + "." : "layer" + std::to_string(i + 2) + ".";
         if (sequential) base += "se_res2block.";
         layer.first = tdnn(base + (blocks ? "tdnn1" : sequential ? "0" : "Conv1dReluBn1"), c, c, 1);
         for (int64_t j = 0; j < config.scale - 1; ++j) {
             const auto index = std::to_string(j);
+            if (speech) {
+                layer.branches.push_back(tdnn(base + "res2." + index, width, width, config.kernels[i], config.dilations[i]));
+                continue;
+            }
             const auto path = base + (sequential ? "1." : "Res2Conv1dReluBn.");
             auto branch = conv(blocks ? base + "res2net_block.blocks." + index + ".conv" : path + "convs." + index,
                                width, width, config.kernels[i], config.dilations[i]);
@@ -133,15 +150,42 @@ EcapaRuntime::EcapaRuntime(const assets::TensorSource & source, core::ExecutionC
             layer.reduce = binding::linear_from_source(store, source, opt.prefix + base + "3.linear1", opt.linear_type, se, c, true);
             layer.expand = binding::linear_from_source(store, source, opt.prefix + base + "3.linear2", opt.linear_type, c, se, true);
         } else {
-            const auto path = base + (blocks ? "se_block.conv" : "SE_Connect.linear");
+            const auto path = base + (speech ? "se.c" : blocks ? "se_block.conv" : "SE_Connect.linear");
             layer.se = {conv(path + "1", se, c, 1, 1, !blocks).weights, conv(path + "2", c, se, 1, 1, !blocks).weights};
         }
     }
-    w.mfa = conv(blocks ? "mfa.conv" : "conv", m, c * 3);
+    if (speech) {
+        auto joined = [&](const std::string & key, std::array<std::string, 3> parts, int64_t out, int64_t in) {
+            Conv layer;
+            layer.config = {3 * in, out, 1, 1, 0, 1, true};
+            std::vector<float> values(out * 3 * in);
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const auto name = opt.prefix + key + "." + parts[i] + ".weight";
+                if (consumed) consumed->insert(name);
+                const auto part = source.require_f32(name, {out, in});
+                // Each part spans input columns of every output row.
+                for (int64_t row = 0; row < out; ++row)
+                    std::copy_n(part.data() + row * in, in, values.data() + (row * 3 + i) * in);
+            }
+            const auto bias = opt.prefix + key + ".bias";
+            if (consumed) consumed->insert(bias);
+            layer.weights.weight = store.make_f32(core::TensorShape::from_dims({out, 3 * in, 1}), std::move(values));
+            layer.weights.bias = store.load_f32_tensor(source, bias, {out});
+            layer.norm = affine(key, out);
+            return layer;
+        };
+        w.mfa = joined("mfa", {"w1", "w2", "w3"}, m, c);
+        w.attention = joined("asp.tdnn", {"x", "mean", "std"}, config.attention_channels, m);
+        w.score = conv("asp.attn", m, config.attention_channels);
+    } else {
+        w.mfa = conv(blocks ? "mfa.conv" : "conv", m, c * 3);
+    }
     if (config.pooling != Pooling::None) {
         const bool global = config.pooling == Pooling::GlobalContext;
-        w.attention = conv(global ? "asp.tdnn.conv" : "pooling.linear1", config.attention_channels, global ? 3 * m : m);
-        w.score = conv(global ? "asp.conv" : "pooling.linear2", m, config.attention_channels);
+        if (!speech) {
+            w.attention = conv(global ? "asp.tdnn.conv" : "pooling.linear1", config.attention_channels, global ? 3 * m : m);
+            w.score = conv(global ? "asp.conv" : "pooling.linear2", m, config.attention_channels);
+        }
         if (!global) w.norm = binding::batch_norm_eval_from_source(store, source, opt.prefix + "bn", 2 * m, 1e-5f);
         w.output = conv(global ? "fc" : "linear", config.embedding_dim, 2 * m, 1, 1, !global);
         if (config.variance_floor == VarianceFloor::AddEpsilon) {
@@ -157,7 +201,8 @@ TensorValue EcapaRuntime::build_features(core::ModuleBuildContext & ctx, TensorV
     const auto se = config_.se_channels;
     const auto width = c / config_.scale;
     // Block TDNNs bypass the first slice, Conv-ReLU-BN layers bypass the last.
-    const int64_t first = options_.layout == CheckpointLayout::Blocks ? 1 : 0;
+    const int64_t first = options_.layout == CheckpointLayout::Blocks ||
+                          options_.layout == CheckpointLayout::SpeechBrain ? 1 : 0;
     auto x = w.input.tdnn(ctx, input);
     TensorValue features;
     for (const auto & layer : w.blocks) {

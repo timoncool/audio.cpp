@@ -12,6 +12,7 @@ namespace engine::models::silero_vad {
 
 struct SileroWeights {
     std::shared_ptr<const assets::TensorSource> source;
+    bool speech_v62 = false;
 };
 
 struct SileroAssetPaths {

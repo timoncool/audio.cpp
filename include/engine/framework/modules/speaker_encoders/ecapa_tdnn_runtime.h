@@ -11,7 +11,7 @@
 
 namespace engine::modules::ecapa_tdnn {
 
-enum class CheckpointLayout { Blocks, NamedLayers, SequentialLayers };
+enum class CheckpointLayout { Blocks, NamedLayers, SequentialLayers, SpeechBrain };
 enum class Pooling { GlobalContext, Simple, None };
 enum class FeatureLayout { ChannelsFirst, TimeFirst };
 enum class VarianceFloor { AddEpsilon, Clamp };

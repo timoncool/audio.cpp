@@ -86,7 +86,10 @@ std::shared_ptr<const SileroBackendWeights> load_backend_weights(
         throw std::runtime_error("Silero VAD weights require a tensor source");
     }
     const auto & source = *weights.source;
-    out->stft_conv_weight = store.load_tensor(source, "stft_conv.weight", storage_type, {258, 1, 256});
+    out->stft_conv_weight = weights.speech_v62
+        ? store.load_tensor_as_shape(source, "stft_conv.weight", storage_type, {258, 256},
+                                     core::TensorShape::from_dims({258, 1, 256}))
+        : store.load_tensor(source, "stft_conv.weight", storage_type, {258, 1, 256});
     out->conv1_weight = store.load_tensor(source, "conv1.weight", storage_type, {128, 129, 3});
     out->conv1_bias = load_f32_bias(store, source, "conv1.bias", {128});
     out->conv2_weight = store.load_tensor(source, "conv2.weight", storage_type, {64, 128, 3});
@@ -99,7 +102,11 @@ std::shared_ptr<const SileroBackendWeights> load_backend_weights(
     out->lstm_weight_hh = store.load_tensor(source, "lstm_cell.weight_hh", storage_type, {4 * kHiddenSize, kHiddenSize});
     out->lstm_bias_ih = load_f32_bias(store, source, "lstm_cell.bias_ih", {4 * kHiddenSize});
     out->lstm_bias_hh = load_f32_bias(store, source, "lstm_cell.bias_hh", {4 * kHiddenSize});
-    out->final_conv_weight = store.load_tensor(source, "final_conv.weight", storage_type, {1, kHiddenSize, 1});
+    // BackendWeightStore's rank-3 reshape accepts only rank-2 or rank-3 sources.
+    out->final_conv_weight = weights.speech_v62
+        ? store.make_from_f32(core::TensorShape::from_dims({1, kHiddenSize, 1}), storage_type,
+                              source.require_f32("final_conv.weight", {kHiddenSize}))
+        : store.load_tensor(source, "final_conv.weight", storage_type, {1, kHiddenSize, 1});
     out->final_conv_bias = load_f32_bias(store, source, "final_conv.bias", {1});
     store.upload();
     weights.source->release_storage();
