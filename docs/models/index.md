@@ -4,8 +4,8 @@ Auto-generated from `model_specs/*.json`.
 
 ## Contents
 
-- [Text-to-speech](#text-to-speech) (74)
-- [Voice cloning](#voice-cloning) (49)
+- [Text-to-speech](#text-to-speech) (75)
+- [Voice cloning](#voice-cloning) (50)
 - [Singing voice conversion](#singing-voice-conversion) (3)
 - [Speech recognition (ASR)](#speech-recognition-asr) (46)
 - [Diarization](#diarization) (3)
@@ -13,7 +13,7 @@ Auto-generated from `model_specs/*.json`.
 - [Voice activity detection (VAD)](#voice-activity-detection-vad) (3)
 - [Wake word](#wake-word) (3)
 - [Turn detection](#turn-detection) (2)
-- [Speech-to-speech](#speech-to-speech) (18)
+- [Speech-to-speech](#speech-to-speech) (19)
 - [Voice conversion](#voice-conversion) (8)
 - [Music generation](#music-generation) (16)
 - [Sound effects](#sound-effects) (9)
@@ -924,6 +924,12 @@ Multilingual autoregressive speech synthesis and reference-audio voice cloning w
 
 </details>
 
+### Mat-TTS v3 (`mat_tts_v3`) - experimental
+
+Russian speech synthesis with original Mat-TTS v3 INT8 and Vocos weights.
+
+No downloadable packages in the spec.
+
 ### mesm-tts (`mesm_tts`) - experimental
 
 mesm-tts: tiny English TTS voices distilled from Kokoro-82M (the Heart variants v2f / v2f_lite / v2g) and gradium/phonon-31m-en (the nine Phonon voices), each packaged as a standalone GGUF. See docs/models/mesm_tts.md.
@@ -1609,6 +1615,12 @@ Multilingual autoregressive speech synthesis and reference-audio voice cloning w
 - **M5-TTS 50M CustomVoice Q8_0**: [`M5-TTS-GGUF/m5-tts-50m-customvoice-q8_0.gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/M5-TTS-GGUF/m5-tts-50m-customvoice-q8_0.gguf)
 
 </details>
+
+### Mat-TTS v3 (`mat_tts_v3`) - experimental
+
+Russian speech synthesis with original Mat-TTS v3 INT8 and Vocos weights.
+
+No downloadable packages in the spec.
 
 ### Ming 3.0 Audio Tiny (`ming3_audio`) - experimental
 
@@ -2711,6 +2723,12 @@ Inworld's 48 kHz voice isolation: an offline checkpoint and a causal realtime ch
 - **Voice Isolator v1 Safetensors (offline + realtime) (f32)**: [`denoiser.safetensors`](https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/denoiser.safetensors), [`denoiser_realtime.safetensors`](https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/denoiser_realtime.safetensors), [`LICENSE`](https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/LICENSE), [`NOTICE`](https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/NOTICE)
 
 </details>
+
+### AmphionLive 9B FP8 (`amphionlive_9b_fp8`) - experimental
+
+Local CUDA speech session. amphionlive.bundle.json v1 pins thinker_root, perception_root, talker_root, frontend_contract and voice_ref. Mono s16le 16000 Hz input, 48000 Hz output, 10 ODE steps. studio.duplex.v1 is negotiated separately.
+
+No downloadable packages in the spec.
 
 ### AudioSR (`audiosr`) - experimental
 
