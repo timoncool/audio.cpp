@@ -12,7 +12,7 @@ Auto-generated from `model_specs/*.json`.
 - [Forced alignment](#forced-alignment) (4)
 - [Voice activity detection (VAD)](#voice-activity-detection-vad) (3)
 - [Wake word](#wake-word) (3)
-- [Turn detection](#turn-detection) (2)
+- [Turn detection](#turn-detection) (3)
 - [Speech-to-speech](#speech-to-speech) (19)
 - [Voice conversion](#voice-conversion) (8)
 - [Music generation](#music-generation) (16)
@@ -2558,6 +2558,18 @@ Streaming Zipformer transducer keyword spotting from sherpa-onnx model exports.
 
 ## Turn detection
 
+
+### SAVA (`sava`) - supported
+
+Causal speech and end-of-turn probabilities at 40 ms resolution, with separate clocks for both outputs.
+
+<details>
+<summary>2 packages</summary>
+
+- **SAVA Q8_0** **(default)**: [`sava-Q8_0.gguf`](https://huggingface.co/handy-computer/sava-gguf/resolve/14148ff23a26fb049b8491388b9b23c3ddd05834/sava-Q8_0.gguf)
+- **SAVA F16**: [`sava-F16.gguf`](https://huggingface.co/handy-computer/sava-gguf/resolve/14148ff23a26fb049b8491388b9b23c3ddd05834/sava-F16.gguf)
+
+</details>
 
 ### Smart Turn v3.2 (`smart_turn`) - supported
 
