@@ -1,7 +1,7 @@
 #pragma once
 #include "engine/community_models/mat_tts_v3/prosody.h"
 #include "engine/community_models/mat_tts_v3/device.h"
-#include <ggml-cpu.h>
+#include "engine/framework/core/backend.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -58,8 +58,17 @@ struct graph {
     std::vector<tensor> keep;
     void execute(ggml_cgraph * g,tensor t) {
         if(env.gpu) env.gpu->run(t,keep);
-        else if(ggml_graph_compute_with_ctx(c,g,env.threads)!=GGML_STATUS_SUCCESS)
-            throw std::runtime_error("Mat-TTS: graph execution failed");
+        else {
+            // All-variants builds load ggml-cpu at runtime. No CPU-only symbols
+            // can be linked into the server, even when using a GPU for the decoder.
+            core::BackendConfig config;
+            config.threads = env.threads;
+            std::unique_ptr<ggml_backend, decltype(&core::free_backend)> cpu(
+                core::init_backend(config), core::free_backend);
+            core::set_backend_threads(cpu.get(), config.threads);
+            if (!cpu || ggml_backend_graph_compute(cpu.get(), g) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("Mat-TTS: graph execution failed");
+        }
         keep.clear();
     }
     void run(tensor t, float * out, size_t size) {

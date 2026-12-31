@@ -7,6 +7,7 @@
 #include "engine/framework/text/codepoints.h"
 #include "engine/framework/io/json.h"
 #include <algorithm>
+#include <climits>
 #include <numeric>
 #include <fstream>
 #include <cmath>
