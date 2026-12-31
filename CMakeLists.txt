@@ -249,7 +249,7 @@ set(AUDIOCPP_GIT_DATE "unknown")
 find_package(Git QUIET)
 if (GIT_FOUND)
     execute_process(
-        COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
+        COMMAND ${GIT_EXECUTABLE} rev-parse --short=8 HEAD
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         OUTPUT_VARIABLE AUDIOCPP_GIT_SHA
         OUTPUT_STRIP_TRAILING_WHITESPACE

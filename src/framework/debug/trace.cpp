@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -72,12 +73,15 @@ std::string timestamp_seconds_local() {
 }
 
 std::string format_scalar_double(double value) {
+#if !defined(__APPLE__)
     char buffer[64];
     const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general);
     if (result.ec == std::errc()) {
         return std::string(buffer, result.ptr);
     }
+#endif
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     out.precision(17);
     out << value;
     return out.str();

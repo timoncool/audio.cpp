@@ -17,6 +17,10 @@ void expect_invalid(Action action) {
 }
 
 int main() {
+    for (const char * text : {"0.08", "4.2", "120", "600", "0.08000000000000002"}) {
+        const auto limit = DurationPolicy::select(false, {}, {}, DurationPolicy::parse_seconds(text));
+        assert(limit.maximum_text() == text);
+    }
     DurationPolicy::validate_presence({});
     for (const auto key : {"duration_sec", "target_duration_sec", "max_duration_sec", "natural_duration"}) {
         expect_invalid([&] { DurationPolicy::validate_presence({{key, ""}}); });

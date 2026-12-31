@@ -36,6 +36,11 @@ jobs:
           source_sha=$(git rev-parse --verify HEAD)
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
+          if [[ "$TAG" == "$source_sha" ]]; then
+            echo "TAG=server-${source_sha:0:8}" >> "$GITHUB_ENV"
+          else
+            [[ "$TAG" == "server-${source_sha:0:8}" ]]
+          fi
           curl -fsSL --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-osx-arm64-1.19.2.tgz -o ort.tgz
           echo "$ORT_SHA256  ort.tgz" | shasum -a 256 -c -
           mkdir ort
@@ -78,7 +83,10 @@ jobs:
           otool -l dist/audiocpp_server | grep -A2 LC_RPATH
           ./dist/audiocpp_server --help > help.txt
           head -3 help.txt
-          version=$(./dist/audiocpp_server --version | head -1)
+          ./dist/audiocpp_server --version > version.txt
+          cat version.txt
+          grep -Fq "git: ${TAG#server-} " version.txt
+          version=$(head -1 version.txt)
           [ "$version" = "audio.cpp ${TAG#server-}" ] || { echo "the program says '$version', not 'audio.cpp ${TAG#server-}'"; exit 1; }
           name=audiocpp-server-macos-arm64-metal.tar.gz
           COPYFILE_DISABLE=1 tar -czf "$name" -C dist .

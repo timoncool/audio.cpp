@@ -12,6 +12,7 @@
 #include <vector>
 
 #if defined(__APPLE__) || defined(ACE_MUSIC_TEST_PORTABLE_SECONDS)
+#include <limits>
 #include <locale>
 #include <sstream>
 #endif
@@ -83,11 +84,24 @@ struct DurationPolicy {
     }
 
     std::string maximum_text() const {
+#if defined(__APPLE__) || defined(ACE_MUSIC_TEST_PORTABLE_SECONDS)
+        // For 0.08..600, fixed notation needs at most one extra fractional digit.
+        for (int digits = 0; digits <= std::numeric_limits<double>::max_digits10 + 1; ++digits) {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out.precision(digits);
+            out << std::fixed << seconds;
+            if (parse_seconds(out.str()) == seconds)
+                return out.str();
+        }
+        throw std::runtime_error("ACE Music could not format max_duration_sec");
+#else
         char buffer[64];
         const auto result = std::to_chars(buffer, buffer + sizeof(buffer), seconds, std::chars_format::general);
         if (result.ec != std::errc{})
             throw std::runtime_error("ACE Music could not format max_duration_sec");
         return std::string(buffer, result.ptr);
+#endif
     }
 
     struct PlanPosition {
