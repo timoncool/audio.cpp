@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -54,9 +56,15 @@ std::optional<Value> typed_value(const ToolParameter & parameter, const std::str
     }
     if (parameter.type != ArgumentType::Number || raw.back() == '.' || raw.find(".e") != std::string::npos ||
         raw.find(".E") != std::string::npos) return std::nullopt;
+    // Floating-point from_chars needs macOS 26. Parse with a fixed decimal point.
+    std::istringstream stream(raw);
+    stream.imbue(std::locale::classic());
     double number;
-    const auto parsed = std::from_chars(raw.data(), end, number);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(number)) return std::nullopt;
+    if (!(stream >> std::noskipws >> number) || !stream.eof() || !std::isfinite(number))
+        return std::nullopt;
+    // Some stream implementations silently round underflow to zero.
+    if (number == 0 && raw.find_first_of("123456789") < raw.find_first_of("eE"))
+        return std::nullopt;
     return Value::make_number(number);
 }
 

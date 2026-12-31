@@ -115,7 +115,7 @@ void reply_lifecycle() {
 void fused_splits() {
     const std::string envelope = "<tool_call>\n<function=inspect>\n<parameter=city>東京</parameter>"
         "<parameter=count>-2</parameter><parameter=active>true</parameter>"
-        "<parameter=ratio>0.25</parameter>\n</function>\n</tool_call>";
+        "<parameter=ratio>2.5e-1</parameter>\n</function>\n</tool_call>";
     const ToolPolicy grant{{"inspect", {{"city", {ArgumentType::String, 6}}, {"count", {ArgumentType::Integer}},
         {"active", {ArgumentType::Boolean}}, {"ratio", {ArgumentType::Number}}}}};
     for (size_t split = 0; split <= envelope.size(); ++split) {
@@ -175,7 +175,8 @@ void current_grant() {
 }
 
 void malformed_envelopes() {
-    const ToolPolicy grant{{"check", {{"n", {ArgumentType::Integer, 20}}}}, {"studio_status", {}}};
+    const ToolPolicy grant{{"check", {{"n", {ArgumentType::Integer, 20}}}}, {"studio_status", {}},
+                           {"decimal", {{"n", {ArgumentType::Number, 20}}}}};
     const std::string open = "<tool_call><function=check>";
     const std::string close = "</function></tool_call>";
     const std::string field = "<parameter=n>5</parameter>";
@@ -204,6 +205,9 @@ void malformed_envelopes() {
     rejected(open + "<parameter=n></parameter>" + close, ToolError::InvalidArguments, "empty integer");
     rejected(open + "<parameter=n>true</parameter>" + close, ToolError::InvalidArguments, "wrong type");
     rejected(open + "<parameter=n>1.5</parameter>" + close, ToolError::InvalidArguments, "fractional integer");
+    for (const std::string value : {"1.5 ", "1,5", "1e999", "1e-999", "1e", "0x1"})
+        rejected("<tool_call><function=decimal><parameter=n>" + value + "</parameter>" + close,
+                 ToolError::InvalidArguments, "invalid decimal: " + value);
     rejected(open + "<parameter=n>9007199254740992</parameter>" + close, ToolError::InvalidArguments, "unsafe integer");
     rejected(open + "<parameter=n>\x80</parameter>" + close, ToolError::InvalidArguments, "broken UTF-8");
     rejected("<tool_call><function=studio_status>" + field + close, ToolError::InvalidArguments, "unexpected argument");
