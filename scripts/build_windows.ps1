@@ -14,6 +14,7 @@ param(
     [ValidateSet("ON", "OFF")]
     [string]$Llamafile = $null,
     [switch]$DeploymentBuild,
+    [string]$MatOrtArchive = "",
     [switch]$NativeModelManager,
     [switch]$SystemOpenSsl,
     [string]$BoringSslArchive = "",
@@ -603,6 +604,19 @@ if ($Clean) {
 
 $sourceDir = Split-Path $PSScriptRoot -Parent
 $buildDir = Join-Path (Join-Path $sourceDir "build") $Preset
+if ($MatOrtArchive) {
+    if (!$DeploymentBuild -or $Target -ne "audiocpp_server" -or $CpuArch -ne "all-variants" -or $ModelSet -ne "full") {
+        throw "The Mat-TTS server requires a full all-variants deployment build"
+    }
+    if ((Get-FileHash -LiteralPath $MatOrtArchive -Algorithm SHA256).Hash -ne "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c") {
+        throw "Expected Microsoft onnxruntime-win-x64-1.31.1.zip"
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $sdk = Join-Path $buildDir ("ort-" + [guid]::NewGuid().ToString("N"))
+    [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $MatOrtArchive).Path, $sdk)
+    $ort = Join-Path $sdk "onnxruntime-win-x64-1.31.1"
+    $matBackend = if ($isCudaPreset) { "cuda" } else { "cpu" }
+}
 
 $configureArgs = @(
     "-S", $sourceDir,
@@ -660,7 +674,9 @@ if ($settings.CxxFlagsDebug -ne "") {
 if ($isCudaPreset) {
     $configureArgs += "-DCUDAToolkit_ROOT=$(Convert-ToCMakePath $cudaRoot)"
     $configureArgs += "-DCMAKE_CUDA_HOST_COMPILER=$(Convert-ToCMakePath $cl)"
-    $configureArgs += "-DCMAKE_CUDA_FLAGS=-Xcompiler=/utf-8"
+    $cudaFlags = "-Xcompiler=/utf-8"
+    if ($cudaRoot -match '12\.9') { $cudaFlags += " -Wno-deprecated-gpu-targets" }
+    $configureArgs += "-DCMAKE_CUDA_FLAGS=$cudaFlags"
     $configureArgs += "-DOpenMP_CUDA_FLAGS=/openmp:experimental"
 }
 if ($isCudaPreset -and $arch -ne "") {
@@ -671,6 +687,9 @@ if ($isCudaPreset -and $arch -ne "") {
 
 if ($DeploymentBuild -and $Target -eq "audiocpp_server" -and $CpuArch -eq "all-variants") {
     $configureArgs += @("--fresh", "-DGGML_CUDA_NCCL=OFF")
+}
+if ($MatOrtArchive) {
+    $configureArgs += @("-DMAT_TTS_ORT_INCLUDE=$(Convert-ToCMakePath $ort)/include", "-DMAT_TTS_SERVER_BACKEND=$matBackend")
 }
 Invoke-Checked $cmake $configureArgs
 Assert-OpenMpConfigured $buildDir
@@ -687,6 +706,11 @@ if ($Target -ne "") {
 
 Write-Host "Build jobs: $effectiveJobs"
 Invoke-Checked $cmake $buildArgs
+if ($MatOrtArchive) {
+    $bin = Join-Path $buildDir "bin"
+    Copy-Item -LiteralPath "$ort/lib/onnxruntime.dll","$ort/ThirdPartyNotices.txt","$buildDir/mat-server.txt","$sourceDir/LICENSE" -Destination $bin
+    Copy-Item -LiteralPath "$ort/LICENSE" -Destination "$bin/LICENSE-onnxruntime"
+}
 
 if ($RunTests) {
     # Unit tests live under ENGINE_BUILD_TESTS; flip ON above, build everything

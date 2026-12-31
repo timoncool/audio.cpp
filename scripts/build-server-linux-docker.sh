@@ -78,6 +78,17 @@ if [ "${1:-}" = "--inside" ]; then
   rm -rf /cache/src && mkdir -p /cache/src
   git -c safe.directory=/src -C /src archive HEAD | tar -x -C /cache/src
   cd /cache/src
+  if [[ ${SPEECH_MAT_ORT:-0} == 1 ]]; then
+    echo 'c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9  /ort.tgz' | sha256sum -c -
+    mkdir /ort
+    tar -xzf /ort.tgz -C /ort --strip-components=1
+    mat=cpu
+    if [[ $backend == cuda* ]]; then mat=cuda; fi
+    flags+=("-DMAT_TTS_ORT_INCLUDE=/ort/include" "-DMAT_TTS_SERVER_BACKEND=$mat")
+    # CMake reads the exact commit of the read-only source mounted above.
+    export GIT_DIR=/src/.git GIT_WORK_TREE=/src GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src
+    test "$(git rev-parse --short=8 HEAD)" = "$version"
+  fi
   # settings come from this script alone, not from a cache an earlier run left
   rm -rf "/cache/build-$backend/CMakeCache.txt"
   cmake -B "/cache/build-$backend" -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -91,6 +102,11 @@ if [ "${1:-}" = "--inside" ]; then
   exe=$(find "/cache/build-$backend" -name audiocpp_server -type f -perm -u+x | head -1)
   mkdir -p "/out/$backend"
   cp "$exe" "/out/$backend/audiocpp_server"
+  if [[ ${SPEECH_MAT_ORT:-0} == 1 ]]; then
+    cp /ort/lib/libonnxruntime.so.1.31.1 "/out/$backend/libonnxruntime.so"
+    cp /ort/LICENSE "/out/$backend/LICENSE-onnxruntime"
+    cp /ort/ThirdPartyNotices.txt LICENSE "/cache/build-$backend/mat-server.txt" "/out/$backend/"
+  fi
   cp "$(gcc -print-file-name=libgomp.so.1)" "/out/$backend/"
   # all-variants: ggml is dynamic now — the CPU backend is per-ISA modules (libggml-cpu-*.so), plus libggml/libggml-base
   # and the GPU backend, all loaded at run time from beside the program (ggml_backend_load_all). Ship every one.
@@ -119,8 +135,12 @@ image=ubuntu:22.04
 [ "$backend" = "cuda" ] && image=nvidia/cuda:13.3.1-devel-ubuntu22.04
 [ "$backend" = "cuda12" ] && image=nvidia/cuda:12.9.1-devel-ubuntu22.04
 jobs_env=()
+if [[ -n ${MAT_ORT_ARCHIVE:-} ]]; then
+  test -f "$MAT_ORT_ARCHIVE"
+  jobs_env+=(-e SPEECH_MAT_ORT=1 -v "$(realpath "$MAT_ORT_ARCHIVE"):/ort.tgz:ro")
+fi
 if [[ -v YUE_BUILD_JOBS ]]; then
-  jobs_env=(-e "YUE_BUILD_JOBS=$jobs")
+  jobs_env+=(-e "YUE_BUILD_JOBS=$jobs")
 fi
 docker run --rm --cpus "$jobs" "${jobs_env[@]}" \
   -e CMAKE_C_COMPILER_LAUNCHER -e CMAKE_CXX_COMPILER_LAUNCHER -e CMAKE_CUDA_COMPILER_LAUNCHER \

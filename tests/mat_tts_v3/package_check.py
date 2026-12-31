@@ -24,8 +24,13 @@ def digest(stream):
     return sha.hexdigest()
 
 
-def check_binary(header, windows, executable):
-    if windows:
+def check_binary(header, platform, executable):
+    if platform == "linux":
+        require(header[:7] == b"\x7fELF\x02\x01\x01" and header[18:20] == b"\x3e\x00",
+                "expected x86-64 ELF")
+        require(int.from_bytes(header[16:18], "little") in ((2, 3) if executable else (3,)),
+                "wrong ELF type")
+    elif platform == "windows":
         require(header.startswith(b"MZ"), "not PE")
         offset = int.from_bytes(header[60:64], "little")
         require(header[offset:offset+6] == b"PE\0\0\x64\x86", "expected x64 PE")
@@ -41,10 +46,13 @@ def inspect(stream, filename, platform, arch, backend, source_sha, executable_sh
     windows = platform == "windows"
     require((platform, arch, backend) in {
         ("windows", "x64", "cpu"), ("windows", "x64", "cuda"),
+        ("linux", "x64", "cpu"), ("linux", "x64", "cuda"),
+        ("linux", "x64", "vulkan"), ("windows", "x64", "vulkan"),
         ("macos", "arm64", "metal")}, "unsupported platform, arch or backend")
     require(re.fullmatch("[0-9a-f]{40}", source_sha) and source_sha != "0"*40, "invalid source SHA")
     exe = "audiocpp_server.exe" if windows else "audiocpp_server"
-    ort = "onnxruntime.dll" if windows else "libonnxruntime.dylib"
+    ort = {"windows": "onnxruntime.dll", "linux": "libonnxruntime.so",
+           "macos": "libonnxruntime.dylib"}[platform]
     hashes = {}
     seen = set()
 
@@ -55,20 +63,23 @@ def inspect(stream, filename, platform, arch, backend, source_sha, executable_sh
         seen.add(name.lower())
         require(0 < size <= 2**31 and len(seen) <= 128, f"invalid member size or count: {name}")
         if name == "mat-server.txt":
-            expected = f"mat_tts_v3 {source_sha} {backend}"
+            expected = f"mat_tts_v3 {source_sha} {'cpu' if backend == 'vulkan' else backend}"
             require(data.read(128).decode("ascii").splitlines() == [expected] and size < 128,
                     "family, source SHA or backend mismatch")
         elif name in ("LICENSE", "LICENSE-onnxruntime", "ThirdPartyNotices.txt"):
             require(size <= 16*1024*1024, "oversized notice")
             data.read().decode("utf-8")
         else:
-            library = (r"(?:ggml|cublasLt|cublas|cudart|cufft|nvrtc|libomp|vcruntime|msvcp)[\w.-]*\.dll"
-                       if windows else r"lib(?:ggml|omp|espeak)[\w.-]*\.dylib")
+            library = {
+                "windows": r"(?:ggml|cublasLt|cublas|cudart|cufft|nvrtc|libomp|vcruntime|msvcp|vcomp140)[\w.-]*\.dll",
+                "linux": r"lib(?:ggml[\w.-]*|gomp)\.so(?:\.\d+)*",
+                "macos": r"lib(?:ggml|omp|espeak)[\w.-]*\.dylib",
+            }[platform]
             require(name in (exe, ort) or re.fullmatch(library, name), f"unexpected member: {name}")
             if name == exe and not windows:
                 require(mode & 0o100, "server not executable")
             header = data.read(65536)
-            check_binary(header, windows, name == exe)
+            check_binary(header, platform, name == exe)
             sha = hashlib.sha256(header)
             for block in iter(lambda: data.read(1024 * 1024), b""):
                 sha.update(block)
@@ -149,6 +160,20 @@ def self_test():
     result = inspect(stream, "test.tar.gz", "macos", "arm64", "metal", source,
                      hashlib.sha256(server).hexdigest(), hashlib.sha256(runtime).hexdigest())
     require(result["sha256"] == hashlib.sha256(stream.getvalue()).hexdigest(), "tar hash mismatch")
+    elf = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00" + bytes(44)
+    for backend in ("vulkan", "cpu", "cuda"):
+        stream = io.BytesIO()
+        mat = "cpu" if backend == "vulkan" else backend
+        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            for name, content in [("audiocpp_server", elf), ("libonnxruntime.so", elf),
+                                  ("libgomp.so.1", elf), ("libggml-cpu-x64.so", elf),
+                                  ("mat-server.txt", f"mat_tts_v3 {source} {mat}\n".encode())]:
+                item = tarfile.TarInfo(name)
+                item.mode, item.size = 0o755, len(content)
+                archive.addfile(item, io.BytesIO(content))
+        stream.seek(0)
+        digest_elf = hashlib.sha256(elf).hexdigest()
+        inspect(stream, "linux.tar.gz", "linux", "x64", backend, source, digest_elf, digest_elf)
     print("OK: ZIP and tar.gz, 10 rejection cases")
 
 

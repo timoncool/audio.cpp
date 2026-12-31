@@ -18,6 +18,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 namespace engine::mat_tts_v3 {
 namespace {
@@ -29,16 +32,27 @@ using J=io::json::Value;
 Ort::Env & environment() {
     static auto env=[] {
 #ifdef _WIN32
-        auto lib=LoadLibraryExW(L"onnxruntime.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+        std::wstring exe(32768, L'\0');
+        auto n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!n || n >= exe.size()) throw std::runtime_error("Mat-TTS: cannot locate server");
+        exe.resize(n);
+        const auto runtime = path(exe).parent_path() / L"onnxruntime.dll";
+        auto lib=LoadLibraryExW(runtime.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto get=lib?reinterpret_cast<decltype(&OrtGetApiBase)>(GetProcAddress(lib,"OrtGetApiBase")):nullptr;
 #else
-        auto lib=dlopen(
 #ifdef __APPLE__
-          "libonnxruntime.dylib",
+        uint32_t count = 0;
+        _NSGetExecutablePath(nullptr, &count);
+        std::string exe(count, '\0');
+        if (!count || _NSGetExecutablePath(exe.data(), &count))
+            throw std::runtime_error("Mat-TTS: cannot locate server");
+        const auto runtime = std::filesystem::canonical(exe.c_str()).parent_path() / "libonnxruntime.dylib";
+#elif defined(__linux__)
+        const auto runtime = std::filesystem::canonical("/proc/self/exe").parent_path() / "libonnxruntime.so";
 #else
-          "libonnxruntime.so",
+        const path runtime = "libonnxruntime.so";
 #endif
-          RTLD_LOCAL|RTLD_NOW);
+        auto lib=dlopen(runtime.c_str(),RTLD_LOCAL|RTLD_NOW);
         auto get=lib?reinterpret_cast<decltype(&OrtGetApiBase)>(dlsym(lib,"OrtGetApiBase")):nullptr;
 #endif
         auto api=get?get()->GetApi(ORT_API_VERSION):nullptr;

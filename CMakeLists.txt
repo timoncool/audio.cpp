@@ -4445,7 +4445,9 @@ if (MAT_TTS_SERVER_BACKEND)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         OUTPUT_VARIABLE mat_source_sha OUTPUT_STRIP_TRAILING_WHITESPACE
         COMMAND_ERROR_IS_FATAL ANY)
-    if (NOT mat_source_sha MATCHES "^${AUDIOCPP_GIT_SHA}[0-9a-f]+$")
+    string(LENGTH "${mat_source_sha}" mat_sha_length)
+    if (NOT mat_sha_length EQUAL 40 OR NOT AUDIOCPP_GIT_SHA MATCHES "^[0-9a-f]+$"
+            OR NOT mat_source_sha MATCHES "^${AUDIOCPP_GIT_SHA}[0-9a-f]*$")
         message(FATAL_ERROR "Missing or inconsistent Mat-TTS source SHA")
     endif()
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mat-server.txt"
