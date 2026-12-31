@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   macos-arm64-metal:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.sha }}
     steps:
@@ -28,25 +28,27 @@ jobs:
           persist-credentials: false
       - name: Verify Mat-TTS runtime and source
         env:
-          ORT_SHA256: ${{ vars.ORT_OSX_ARM64_1_20_1_SHA256 }}
+          # The 1.20.1 arm64 dylib requires macOS 13.3. Keep Ventura 13.0.
+          ORT_SHA256: 370c49770e2e1f243e17c7b227bb7f4b3da793b847d02f38016dc0e46c30fbe1
         run: |
           set -euo pipefail
           [[ "$ORT_SHA256" =~ ^[0-9a-f]{64}$ ]]
           source_sha=$(git rev-parse --verify HEAD)
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
-          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz -o ort.tgz
+          curl -fsSL --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-osx-arm64-1.19.2.tgz -o ort.tgz
           echo "$ORT_SHA256  ort.tgz" | shasum -a 256 -c -
           mkdir ort
           tar -xzf ort.tgz --strip-components=1 -C ort
           test -s ort/lib/libonnxruntime.dylib
+          grep -Eq '^#define ORT_API_VERSION 19$' ort/include/onnxruntime_c_api.h
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='@loader_path' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_VULKAN=OFF -DGGML_METAL=ON -DENGINE_ENABLE_METAL=ON \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF \
-            -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_BUILD_TESTS=OFF \
             -DMAT_TTS_ORT_INCLUDE="$PWD/ort/include" -DMAT_TTS_SERVER_BACKEND=metal \
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF -DAUDIOCPP_USE_SYSTEM_OPENSSL=OFF \
             "-DAUDIOCPP_VERSION=${TAG#server-}" -DAUDIOCPP_MODEL_SET=full
@@ -79,7 +81,7 @@ jobs:
           version=$(./dist/audiocpp_server --version | head -1)
           [ "$version" = "audio.cpp ${TAG#server-}" ] || { echo "the program says '$version', not 'audio.cpp ${TAG#server-}'"; exit 1; }
           name=audiocpp-server-macos-arm64-metal.tar.gz
-          tar -czf "$name" -C dist .
+          COPYFILE_DISABLE=1 tar -czf "$name" -C dist .
           python3 -I -B tests/mat_tts_v3/package_check.py "$name" \
             --platform macos --arch arm64 --backend metal --source-sha "$SOURCE_SHA" \
             --executable-sha256 "$(shasum -a 256 "$exe" | cut -d ' ' -f1)" \

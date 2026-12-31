@@ -39,9 +39,9 @@ directory. Configure with `-DAUDIOCPP_MODEL_SET=full`,
 `-DMAT_TTS_ORT_INCLUDE=/absolute/path/to/ort/include` and
 `-DMAT_TTS_SERVER_BACKEND=cuda -DENGINE_ENABLE_CUDA=ON` for Windows
 x64 CUDA, or `cpu` and CUDA off for Windows CPU. Build the Release
-`audiocpp_server` target. The macOS workflow requires repository variable
-`ORT_OSX_ARM64_1_20_1_SHA256` (independently verified lowercase SHA-256 of
-the official ORT SDK tarball). It builds the arm64 Metal server; **Mat-TTS
+`audiocpp_server` target. The macOS workflow pins the official ORT 1.19.2
+arm64 SDK by SHA-256 and uses its matching headers and library. The 1.20.1
+dylib requires macOS 13.3, above the 13.0 target. The server uses Metal; **Mat-TTS
 itself must use CPU on macOS**, not Metal. ORT runs the frontend, not
 the native CUDA acoustic model.
 
